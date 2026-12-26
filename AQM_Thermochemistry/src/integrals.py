@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
-from scipy.special import hyp1f1
+from scipy.special import gammainc, gammaln, hyp1f1
 
 
 def double_factorial(n: int) -> int:
@@ -39,21 +39,22 @@ def primitive_norm(alpha: float, lx: int, ly: int, lz: int) -> float:
 def boys_function(n: int, T: np.ndarray) -> np.ndarray:
     """Exact Boys function F_n(T) for arbitrary non-negative array T."""
     T = np.asarray(T, dtype=np.float64)
-    # hyp1f1(n+0.5, n+1.5, -T) / (2n+1) is exact and numerically stable for moderate T.
-    # For very large T (> 40), use exact asymptotic form to avoid underflow/cancellation.
+    if not isinstance(n, (int, np.integer)) or n < 0 or not np.all(np.isfinite(T) & (T >= 0)):
+        raise ValueError("Boys order and argument must be nonnegative and finite")
     res = np.empty_like(T)
     small = T < 1e-10
-    large = T > 40.0
-    mid = (~small) & (~large)
-    if np.any(small):
-        t = T[small]
-        res[small] = 1.0 / (2 * n + 1) - t / (2 * n + 3) + 0.5 * t * t / (2 * n + 5)
-    if np.any(mid):
-        res[mid] = hyp1f1(n + 0.5, n + 1.5, -T[mid]) / (2 * n + 1)
-    if np.any(large):
-        t = T[large]
-        df = double_factorial(2 * n - 1)
-        res[large] = df / (2.0 ** (n + 1)) * np.sqrt(math.pi / (t ** (2 * n + 1)))
+    t = T[small]
+    res[small] = 1 / (2*n + 1) - t / (2*n + 3) + 0.5*t*t / (2*n + 5)
+    a = n + 0.5
+    t = T[~small]
+    reg = gammainc(a, t)
+    # P(a,t) can underflow at high orders even when F_n itself is representable.
+    ok = reg >= np.finfo(float).tiny
+    vals = np.empty_like(t)
+    vals[ok] = 0.5 * np.exp(gammaln(a) + np.log(reg[ok]) - a * np.log(t[ok]))
+    if not ok.all():
+        vals[~ok] = hyp1f1(a, a + 1, -t[~ok]) / (2*n + 1)
+    res[~small] = vals
     return res
 
 
@@ -95,13 +96,12 @@ def hermite_E_table(i_max: int, j_max: int, a: np.ndarray, b: np.ndarray, Xab: f
     return E
 
 
-def hermite_R_table(L_max: int, p: np.ndarray, PC: np.ndarray) -> np.ndarray:
+def hermite_R_table(L_max: int, p: np.ndarray, PC: np.ndarray) -> Dict[Tuple[int, int, int], np.ndarray]:
     """
     Compute R[t, u, v, ...] at n=0 for t + u + v <= L_max.
     p: array of shape (...)
     PC: array of shape (..., 3)
     """
-    shape = p.shape
     X = PC[..., 0]
     Y = PC[..., 1]
     Z = PC[..., 2]
@@ -109,7 +109,7 @@ def hermite_R_table(L_max: int, p: np.ndarray, PC: np.ndarray) -> np.ndarray:
     T = p * r2
 
     # R_cur holds R^n for decreasing n from L_max down to 0
-    # Store as dict keyed by (t, u, v) for simplicity and speed (L_max <= 4 -> <= 35 entries)
+    # Cartesian d-shell quartets require total orders through eight.
     R_next: Dict[Tuple[int, int, int], np.ndarray] = {}
     for n in range(L_max, -1, -1):
         R_cur: Dict[Tuple[int, int, int], np.ndarray] = {}
@@ -181,6 +181,8 @@ def _normalize_cgto(ang: Tuple[int, int, int], exps: np.ndarray, raw_coeffs: np.
     Ez = hermite_E_table(lz, lz, aa, bb, 0.0)[lz, lz, 0]
     s_mat = (math.pi / p) ** 1.5 * Ex * Ey * Ez
     norm_sq = float(c @ s_mat @ c)
+    if not math.isfinite(norm_sq) or norm_sq <= 0:
+        raise ValueError("Invalid contraction norm")
     return c / math.sqrt(norm_sq)
 
 
@@ -188,7 +190,7 @@ def build_basis(
     atoms: Sequence[Tuple[int, Sequence[float]]],
     basis_name: str,
     basis_json_path: str | Path,
-) -> Tuple[List[CGTO], np.ndarray]:
+) -> Tuple[List[CGTO], np.ndarray, np.ndarray]:
     """
     Build Cartesian CGTO list and Cartesian-to-basis transformation matrix C_sph
     (shape: n_cart x n_basis) handling spherical d-shells when specified by BSE.
@@ -208,39 +210,28 @@ def build_basis(
             exps = np.array([float(x) for x in sh["exponents"]], dtype=np.float64)
             ams = sh["angular_momentum"]
             coeffs_list = sh["coefficients"]
-            func_type = sh["function_type"]
+            func_type = sh.get("function_type", "gto")
 
-            # Handle SP shells (len(ams) == len(coeffs_list) > 1) vs general contractions (len(ams) == 1)
-            if len(ams) == 1:
-                l = ams[0]
-                if l > 2:
-                    continue  # f functions not needed for H2/LiH benchmark sets used here
-                for raw_c in coeffs_list:
-                    rc = np.array([float(x) for x in raw_c], dtype=np.float64)
-                    mask = np.abs(rc) > 1e-14
-                    e_sub, rc_sub = exps[mask], rc[mask]
-                    for ang in CART_ORDER[l]:
-                        c_norm = _normalize_cgto(ang, e_sub, rc_sub)
-                        cgtos.append(CGTO(center=center, ang=ang, exps=e_sub, coeffs=c_norm, atom_idx=a_idx))
-                    if l == 2 and func_type == "gto_spherical":
-                        trafo_blocks.append(CART_TO_SPH_D.T)  # 6 x 5
-                        basis_atom_idx.extend([a_idx] * 5)
-                    else:
-                        n_c = len(CART_ORDER[l])
-                        trafo_blocks.append(np.eye(n_c, dtype=np.float64))
-                        basis_atom_idx.extend([a_idx] * n_c)
-            else:
-                # SP shell: one coefficient vector per angular momentum
-                for l, raw_c in zip(ams, coeffs_list):
-                    rc = np.array([float(x) for x in raw_c], dtype=np.float64)
-                    mask = np.abs(rc) > 1e-14
-                    e_sub, rc_sub = exps[mask], rc[mask]
-                    for ang in CART_ORDER[l]:
-                        c_norm = _normalize_cgto(ang, e_sub, rc_sub)
-                        cgtos.append(CGTO(center=center, ang=ang, exps=e_sub, coeffs=c_norm, atom_idx=a_idx))
-                    n_c = len(CART_ORDER[l])
-                    trafo_blocks.append(np.eye(n_c, dtype=np.float64))
-                    basis_atom_idx.extend([a_idx] * n_c)
+            for l in ams:
+                if l not in CART_ORDER:
+                    raise NotImplementedError(f"Unsupported angular momentum l={l}")
+            if not exps.size or not np.all(np.isfinite(exps) & (exps > 0)):
+                raise ValueError("Shell exponents must be finite and positive")
+            if not ams or not coeffs_list or (len(ams) > 1 and len(ams) != len(coeffs_list)):
+                raise ValueError("Invalid angular momentum / contraction count")
+            # General contractions share one l. SP shells have one vector per l.
+            orders = ams * len(coeffs_list) if len(ams) == 1 else ams
+            for l, raw in zip(orders, coeffs_list):
+                rc = np.asarray(raw, dtype=float)
+                if rc.shape != exps.shape or not np.isfinite(rc).all() or not rc.any():
+                    raise ValueError("Invalid coefficients or exponent/coefficient length mismatch")
+                mask = rc != 0
+                for ang in CART_ORDER[l]:
+                    coeff = _normalize_cgto(ang, exps[mask], rc[mask])
+                    cgtos.append(CGTO(center, ang, exps[mask], coeff, a_idx))
+                block = CART_TO_SPH_D.T if l == 2 and func_type == "gto_spherical" else np.eye(len(CART_ORDER[l]))
+                trafo_blocks.append(block)
+                basis_atom_idx.extend([a_idx] * block.shape[1])
 
     # Assemble block-diagonal transformation matrix (n_cart x n_basis)
     n_cart = sum(b.shape[0] for b in trafo_blocks)
@@ -325,11 +316,13 @@ def compute_1e_integrals(
     return S, T, V
 
 
-def compute_eri(cgtos: Sequence[CGTO]) -> np.ndarray:
+def compute_eri(cgtos: Sequence[CGTO], eri_tol: float = 1e-13) -> np.ndarray:
     """
     Compute exact 4-index Cartesian ERI tensor (ij|kl) using McMurchie-Davidson
     with 8-fold permutational symmetry and pair precomputation.
     """
+    if not np.isfinite(eri_tol) or eri_tol < 0 or not cgtos:
+        raise ValueError("Expected nonempty basis and finite, nonnegative ERI tolerance")
     n = len(cgtos)
     eri = np.zeros((n, n, n, n), dtype=np.float64)
 
@@ -361,7 +354,7 @@ def compute_eri(cgtos: Sequence[CGTO]) -> np.ndarray:
                     etu = et * Ey[u].ravel()
                     for v in range(iz + jz + 1):
                         coeff = cc * etu * Ez[v].ravel()
-                        if np.max(np.abs(coeff)) > 1e-15:
+                        if np.any(coeff):
                             tuv_list.append((t, u, v, coeff))
             L_ij = ix + jx + iy + jy + iz + jz
             pairs.append((i, j, p, P, L_ij, tuv_list))
@@ -370,51 +363,72 @@ def compute_eri(cgtos: Sequence[CGTO]) -> np.ndarray:
     n_pairs = len(pairs)
     pref_const = 2.0 * (math.pi ** 2.5)
 
-    def _eval_pair_pair(pair_ab, pair_cd) -> float:
-        _, _, p, P, L_ab, tuv_ab = pair_ab
-        _, _, q, Q, L_cd, tuv_cd = pair_cd
-        p_2d = p[:, None]
-        q_2d = q[None, :]
-        pq_sum = p_2d + q_2d
-        rho = (p_2d * q_2d) / pq_sum
-        PQ = P[:, None, :] - Q[None, :, :]
-        base_pref = pref_const / (p_2d * q_2d * np.sqrt(pq_sum))
-        R_tab = hermite_R_table(L_ab + L_cd, rho, PQ)
-        val = 0.0
-        for t, u, v, c_ab in tuv_ab:
-            for tau, nu, phi, c_cd in tuv_cd:
-                sign = -1.0 if ((tau + nu + phi) & 1) else 1.0
-                mat = base_pref * R_tab[(t + tau, u + nu, v + phi)]
-                val += sign * float(c_ab @ mat @ c_cd)
-        return val
+    # Evaluate primitive quartets in batches. All rows in a batch share
+    # primitive dimensions and maximum Hermite order, but not exponents.
+    def evaluate(ab, cd):
+        groups = {}
+        for row, (a, b) in enumerate(zip(ab, cd)):
+            key = (pairs[a][2].size, pairs[b][2].size, pairs[a][4] + pairs[b][4])
+            groups.setdefault(key, []).append(row)
+        values = np.zeros(len(ab))
+        for (na, nb, order), rows in groups.items():
+            chunk = max(1, 16384 // (na * nb))
+            for start in range(0, len(rows), chunk):
+                ids = rows[start:start + chunk]
+                left = [pairs[ab[i]] for i in ids]
+                right = [pairs[cd[i]] for i in ids]
+                p = np.stack([a[2] for a in left])[:, :, None]
+                q = np.stack([b[2] for b in right])[:, None, :]
+                PQ = (np.stack([a[3] for a in left])[:, :, None, :]
+                      - np.stack([b[3] for b in right])[:, None, :, :])
+                pref = pref_const / (p * q * np.sqrt(p + q))
+                table = hermite_R_table(order, p * q / (p + q), PQ)
+                terms = {}
+                for k, (a, b) in enumerate(zip(left, right)):
+                    for t, u, v, ca in a[5]:
+                        for x, y, z, cb in b[5]:
+                            key = (t + x, u + y, v + z)
+                            terms.setdefault(key, []).append((k, ca, cb, (-1)**(x+y+z)))
+                result = np.zeros(len(ids))
+                for key, entries in terms.items():
+                    indices, ca, cb, signs = zip(*entries)
+                    idx = np.asarray(indices)
+                    integrals = np.einsum("ki,kij,kj->k", np.asarray(ca),
+                                          (pref * table[key])[idx], np.asarray(cb))
+                    np.add.at(result, idx, signs * integrals)
+                values[ids] = result
+        return values
 
-    # Diagonal bounds sqrt((ij|ij)) for exact Cauchy-Schwarz screening
-    diag_bounds = np.zeros(n_pairs, dtype=np.float64)
-    for idx_ab in range(n_pairs):
-        if pairs[idx_ab][5]:
-            dval = _eval_pair_pair(pairs[idx_ab], pairs[idx_ab])
-            diag_bounds[idx_ab] = math.sqrt(max(dval, 0.0))
+    indices = np.arange(n_pairs)
+    diagonal = evaluate(indices, indices)
+    diag_bounds = np.sqrt(np.maximum(diagonal, 0.0))
 
     # Exact reflection-plane parity screening when all basis centers lie on the z-axis (x=y=0)
     on_z_axis = all((abs(g.center[0]) < 1e-14 and abs(g.center[1]) < 1e-14) for g in cgtos)
     pair_xpar = [(cgtos[p_[0]].ang[0] + cgtos[p_[1]].ang[0]) & 1 for p_ in pairs]
     pair_ypar = [(cgtos[p_[0]].ang[1] + cgtos[p_[1]].ang[1]) & 1 for p_ in pairs]
 
+    max_bound = float(diag_bounds.max(initial=0.0))
+    ab, cd = [], []
     for idx_ab in range(n_pairs):
-        if diag_bounds[idx_ab] < 1e-13:
+        if diag_bounds[idx_ab] * max_bound < eri_tol:
             continue
-        i, j = pairs[idx_ab][0], pairs[idx_ab][1]
         xab, yab = pair_xpar[idx_ab], pair_ypar[idx_ab]
-        for idx_cd in range(idx_ab, n_pairs):
-            if diag_bounds[idx_ab] * diag_bounds[idx_cd] < 1e-13:
+        for idx_cd in range(idx_ab + 1, n_pairs):
+            if diag_bounds[idx_ab] * diag_bounds[idx_cd] < eri_tol:
                 continue
             if on_z_axis and ((xab ^ pair_xpar[idx_cd]) or (yab ^ pair_ypar[idx_cd])):
                 continue
-            k, l = pairs[idx_cd][0], pairs[idx_cd][1]
-            val = _eval_pair_pair(pairs[idx_ab], pairs[idx_cd])
-            if val != 0.0:
-                eri[i, j, k, l] = eri[j, i, k, l] = eri[i, j, l, k] = eri[j, i, l, k] = val
-                eri[k, l, i, j] = eri[l, k, i, j] = eri[k, l, j, i] = eri[l, k, j, i] = val
+            ab.append(idx_ab)
+            cd.append(idx_cd)
+    values = evaluate(ab, cd)
+    keep = indices[diag_bounds**2 >= eri_tol]
+    pq = np.array([(a[0], a[1]) for a in pairs], dtype=np.intp)
+    i, j = pq[np.concatenate((np.asarray(ab, dtype=np.intp), keep))].T
+    k, l = pq[np.concatenate((np.asarray(cd, dtype=np.intp), keep))].T
+    values = np.concatenate((values, diagonal[keep]))
+    eri[i, j, k, l] = eri[j, i, k, l] = eri[i, j, l, k] = eri[j, i, l, k] = values
+    eri[k, l, i, j] = eri[l, k, i, j] = eri[k, l, j, i] = eri[l, k, j, i] = values
 
     return eri
 
@@ -423,14 +437,15 @@ def compute_molecular_integrals(
     atoms: Sequence[Tuple[int, Sequence[float]]],
     basis_name: str,
     basis_json_path: str | Path,
-) -> Dict[str, np.ndarray | float]:
+    eri_tol: float = 1e-13,
+) -> Dict[str, np.ndarray | float | str | Tuple[int, ...]]:
     """
     Compute all molecular integrals transformed into the target basis
     (pure spherical d-functions if specified by BSE), plus nuclear repulsion energy.
     """
     cgtos, C, basis_atom_idx = build_basis(atoms, basis_name, basis_json_path)
     S_c, T_c, V_c = compute_1e_integrals(cgtos, atoms)
-    eri_c = compute_eri(cgtos)
+    eri_c = compute_eri(cgtos, eri_tol=eri_tol)
 
     # Transform to spherical basis if C != I
     if C.shape[0] != C.shape[1] or not np.allclose(C, np.eye(C.shape[0])):
@@ -458,4 +473,8 @@ def compute_molecular_integrals(
         "E_nuc": e_nuc,
         "n_basis": S.shape[0],
         "basis_atom_idx": basis_atom_idx,
+        "basis_parity": np.array([(-1)**sum(cgtos[i].ang) for i in np.argmax(abs(C), axis=0)]),
+        "atomic_numbers": tuple(z for z, _ in atoms),
+        "basis_name": basis_name,
+        "basis_json_path": str(Path(basis_json_path).resolve()),
     }

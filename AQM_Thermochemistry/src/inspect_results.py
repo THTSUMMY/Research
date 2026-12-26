@@ -1,49 +1,87 @@
-"""Print full numerical summary tables and verification diagnostics."""
+"""Inspect a pipeline JSON file and fail on violated mandatory checks."""
 import json
 import math
+import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-d = json.load(open(ROOT / "results" / "all_results.json", encoding="utf-8"))
+from run_all import RESULTS_DIR, R_GAS, VAR_TOL, _require_verifications, variational_checks
 
-print("=== VARIATIONAL CHECK DETAILS ===")
-for mol, pd in [("H2", d["h2_pes"]), ("LiH", d["lih_pes"])]:
-    for bas, rows in pd.items():
-        for r in rows:
-            if not (r["E_fci"] <= r["E_uhf"] + 1e-9 and r["E_uhf"] <= r["E_rhf"] + 1e-9):
-                print(
-                    f"  {mol}/{bas} R={r['R']}: FCI={r['E_fci']:.8f}, UHF={r['E_uhf']:.8f}, "
-                    f"RHF={r['E_rhf']:.8f}, FCI-UHF={r['E_fci']-r['E_uhf']:.2e}"
-                )
 
-tc = d["temperature_curves"]
-idx1000 = min(range(len(tc["T"])), key=lambda i: abs(tc["T"][i] - 1000.0))
-idx298 = min(range(len(tc["T"])), key=lambda i: abs(tc["T"][i] - 298.15))
-R_GAS = 8.31446261815324
-print(f"\nT=298.15K S_dist - S_eq_prac = {tc['h2_dist_S_prac'][idx298] - tc['h2_eq_S_prac'][idx298]:.6f} J/(mol K)")
-print(f"T=1000.0K S_dist - S_eq_prac = {tc['h2_dist_S_prac'][idx1000] - tc['h2_eq_S_prac'][idx1000]:.6f} J/(mol K) vs R*ln2 = {R_GAS*math.log(2):.6f}")
+def inspect(data):
+    print(f"=== NESTED VARIATIONAL CHECKS (tolerance {VAR_TOL:g} Eh) ===")
+    failures = []
+    descriptive = []
+    for mol, scans in (("H2", data["h2_pes"]), ("LiH", data["lih_pes"])):
+        for basis, rows in scans.items():
+            for row in rows:
+                frozen = row.get("n_frozen", int(mol == "LiH" and basis != "sto-3g")) > 0
+                checks = variational_checks(row, frozen)
+                loc = f"{mol}/{basis} R={row['R']:g}"
+                if not checks["uhf_le_rhf"]:
+                    failures.append(f"{loc}: AE-UHF > RHF")
+                if not checks["fci_le_nested_reference"]:
+                    relation = "FC-FCI > RHF (same core)" if frozen else "AE-FCI > AE-UHF"
+                    failures.append(f"{loc}: {relation}")
+                if checks["fc_above_ae_uhf"]:
+                    descriptive.append(f"{loc}: {row['E_fci'] - row['E_uhf']:.3e} Eh")
+                if not row.get("rhf_converged", True) or not row.get("uhf_converged", True):
+                    failures.append(f"{loc}: unconverged SCF")
+    print(f"Mandatory violations: {len(failures)}")
+    for message in failures:
+        print("  FAIL", message)
+    print(f"Descriptive only: FC-FCI above AE-UHF at {len(descriptive)} points")
+    for message in descriptive:
+        print(" ", message)
 
-print("\n=== RRHO vs EXACT ANHARMONIC DVR COMPARISON ===")
-print(json.dumps(d["rrho_compare"], indent=2))
+    verif = data["verifications"]
+    if "metadata" not in data:
+        print("Legacy output: missing SCF diagnostics and run metadata. Regenerate for full checks.")
+    tc = data["temperature_curves"]
+    for T in (298.15, 1000.0):
+        if T in tc["T"]:
+            idx = tc["T"].index(T)
+            delta = tc["h2_dist_S_prac"][idx] - tc["h2_eq_S_prac"][idx]
+            print(f"T={T:g} K S_dist - S_eq_prac = {delta:.6f} J/(mol K), R ln 2 = {R_GAS*math.log(2):.6f}")
 
-print("\n=== VIRIAL THEOREM SUMMARY ===")
-for k, v in d["verifications"]["virial_theorem"].items():
-    print(f"  {k:12s}: -<V>/<T> at Re = {v['virial_ratio_Re']:.5f}, RMS virial residual = {v['rms_virial_residual_au']:.5f} Eh")
+    print("\n=== INTERNAL Cv (J/mol/K) ===")
+    comparison = data["rrho_compare"]
+    if "T_eval" in comparison:
+        print("Mol  T(K)   Classical RRHO   Quantum RRHO   Anharmonic DVR")
+        for mol in ("H2", "LiH"):
+            for row in comparison[mol]:
+                print(f"{mol:3s} {row['T_K']:7.2f} {row['classical_RRHO_CV_int']:13.6f} "
+                      f"{row['quantum_RRHO_CV_int']:14.6f} {row['anharmonic_DVR_CV_int']:16.6f}")
+    else:
+        print("Legacy comparison, temperatures may be unmatched")
 
-print("\n=== COMPLETE THERMOCHEMISTRY SUMMARY TABLE ===")
-hdr = f"{'Mol':3s} {'Basis':8s} {'Meth':4s} {'Re(A)':>7s} {'we':>6s} {'nu01':>6s} {'De':>6s} {'ZPE':>5s} {'D0':>6s} {'dH298':>6s} {'S298':>6s} {'Cp298':>5s} {'-V/T':>7s}"
-print(hdr)
-print("-" * len(hdr))
-for r in d["summary_table"]:
-    def fmt(val, f):
-        if val is None or (isinstance(val, float) and math.isnan(val)):
-            return "  ---"
-        return format(val, f)
-    print(
-        f"{r['molecule']:3s} {r['basis']:8s} {r['method']:4s} "
-        f"{fmt(r.get('R_e_ang'), '7.4f')} {fmt(r.get('omega_e_cm1'), '6.1f')} "
-        f"{fmt(r.get('nu_01_cm1'), '6.1f')} {fmt(r.get('D_e_kJmol'), '6.2f')} "
-        f"{fmt(r.get('ZPE_kJmol'), '5.2f')} {fmt(r.get('D_0_kJmol'), '6.2f')} "
-        f"{fmt(r.get('dH_298_kJmol'), '6.2f')} {fmt(r.get('S_298_JmolK'), '6.2f')} "
-        f"{fmt(r.get('Cp_298_JmolK'), '5.2f')} {fmt(r.get('virial_ratio_Re'), '7.4f')}"
-    )
+    print("\n=== VIRIAL THEOREM ===")
+    for key, check in verif["virial_theorem"].items():
+        print(f"{key:12s} -V/T at Re = {check['virial_ratio_Re']:.5f}, "
+              f"RMS interpolated residual = {check['rms_virial_residual_au']:.5f} Eh")
+        for label, point in check.get("direct_finite_difference", {}).items():
+            print(f"  {label}: R={point['R_bohr']:.6f} bohr, direct residual "
+                  f"{point['virial_residual_fd_au']:.4e} Eh, spline slope error "
+                  f"{point['spline_derivative_error']:.3e} Eh/bohr")
+
+    print("\n=== THERMOCHEMISTRY SUMMARY ===")
+    print("Mol Basis    Method     Re(A)     we   nu01     De   ZPE     D0  dH298   S298  Cp298   -V/T Jmax")
+    columns = (("R_e_ang", "7.4f"), ("omega_e_cm1", "6.1f"), ("nu_01_cm1", "6.1f"),
+               ("D_e_kJmol", "6.2f"), ("ZPE_kJmol", "5.2f"), ("D_0_kJmol", "6.2f"),
+               ("dH_298_kJmol", "6.2f"), ("S_298_JmolK", "6.2f"), ("Cp_298_JmolK", "6.2f"),
+               ("virial_ratio_Re", "6.4f"), ("J_max_bound", "4d"))
+    for row in data["summary_table"]:
+        values = []
+        for key, fmt in columns:
+            val = row.get(key)
+            values.append(format(val, fmt) if val is not None and math.isfinite(val)
+                          else "---".rjust(int(fmt[0])))
+        label = row.get("method_label", row["method"])
+        print(f"{row['molecule']:3s} {row['basis']:8s} {label:7s}", *values)
+    _require_verifications(verif)
+    if failures:
+        raise RuntimeError("Recomputed mandatory checks failed")
+
+
+if __name__ == "__main__":
+    path = Path(sys.argv[1]) if len(sys.argv) > 1 else RESULTS_DIR / "all_results.json"
+    inspect(json.loads(path.read_text(encoding="utf-8")))

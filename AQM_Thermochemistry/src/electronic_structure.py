@@ -12,282 +12,275 @@ Second-quantized electronic structure solvers built from scratch:
 from __future__ import annotations
 
 import itertools
-from typing import Dict, List, Optional, Tuple
+import math
+from functools import lru_cache
+from typing import Dict, List, Tuple
 
 import numpy as np
 from scipy.linalg import eigh
 from scipy.sparse.linalg import LinearOperator, eigsh
 
 
-def _orthogonalizer(S: np.ndarray, tol: float = 1e-10) -> np.ndarray:
-    """Symmetric (Lowdin) orthogonalization matrix X = S^{-1/2}."""
-    eigvals, eigvecs = eigh(S)
-    keep = eigvals > tol
-    return eigvecs[:, keep] @ np.diag(eigvals[keep] ** -0.5) @ eigvecs[:, keep].T
+def _orthogonalizer(S: np.ndarray, tol: float = 1e-10, n_required: int = 1) -> np.ndarray:
+    """Canonical orthogonalization in the retained overlap eigenspace."""
+    s, U = eigh(S)
+    keep = s > tol
+    if keep.sum() < n_required:
+        raise ValueError(f"Only {keep.sum()} independent AOs for {n_required} occupied orbitals")
+    return U[:, keep] / np.sqrt(s[keep])[None, :]
 
 
-def run_rhf(
-    ints: Dict[str, np.ndarray | float],
-    n_elec: int,
-    max_iter: int = 120,
-    tol: float = 1e-11,
-) -> Dict[str, np.ndarray | float]:
-    """Closed-shell Restricted Hartree-Fock with Pulay DIIS."""
-    assert n_elec % 2 == 0, "RHF requires an even number of electrons."
-    n_occ = n_elec // 2
+def _density(C, n):
+    return C[:, :n] @ C[:, :n].T
+
+
+def _check_orbitals(C, S, D, n):
+    if not np.allclose(C.T @ S @ C, np.eye(C.shape[1]), atol=1e-8, rtol=0):
+        raise RuntimeError("Nonorthonormal SCF orbitals")
+    if not np.isclose(np.trace(D @ S), n, atol=1e-8, rtol=0):
+        raise RuntimeError("Incorrect SCF particle number")
+
+
+def _fock_energy(ints, densities, X):
+    """One density for RHF (per spin), two for UHF. Rebuild all observables together."""
+    S, H, eri = ints["S"], ints["H_core"], ints["eri"]
+    factor = 2 if len(densities) == 1 else 1
+    total = factor * sum(densities)
+    h_j = H + np.einsum("ijkl,kl->ij", eri, total)
+    focks = [h_j - np.einsum("ikjl,kl->ij", eri, D) for D in densities]
+    energy = 0.5 * factor * sum(np.sum(D * (H + F)) for D, F in zip(densities, focks))
+    errors = [X.T @ (F @ D @ S - S @ D @ F) @ X for D, F in zip(densities, focks)]
+    return np.array(focks), float(energy + ints["E_nuc"]), np.ravel(errors)
+
+
+def _diis(history, F, error):
+    history.append((F, error))
+    if len(history) > 8:
+        history.pop(0)
+    m = len(history)
+    if m < 2 or np.linalg.norm(error) > 1:
+        return F
+    errors = np.array([e for _, e in history])
+    B = np.ones((m + 1, m + 1))
+    B[:-1, :-1] = errors @ errors.T
+    B[-1, -1] = 0
+    try:
+        coeff = np.linalg.solve(B, np.eye(m + 1)[-1])[:-1]
+    except np.linalg.LinAlgError:
+        return F
+    if np.max(np.abs(coeff)) > 1e5:
+        return F
+    return sum(c * f for c, (f, _) in zip(coeff, history))
+
+
+def _canonicalize(C, F, n):
+    # Preserve the occupied subspace even at a near degeneracy. The off-block
+    # residual is measured independently against the final unshifted Fock.
+    blocks = []
+    for block in (C[:, :n], C[:, n:]):
+        if block.shape[1]:
+            blocks.append(block @ eigh(block.T @ F @ block)[1])
+    return np.column_stack(blocks)
+
+
+def _scf(ints, X, occ, orbitals, max_iter, tol, initial_densities=None, level_shift=0.0):
+    if max_iter < 1 or not np.isfinite(tol) or tol <= 0:
+        raise ValueError("Invalid SCF iteration limit or tolerance")
     S = ints["S"]
-    T = ints["T"]
-    H = ints["H_core"]
-    eri = ints["eri"]
-    e_nuc = float(ints["E_nuc"])
-
-    X = _orthogonalizer(S)
-    F_p = X.T @ H @ X
-    eps, C_p = eigh(F_p)
-    C = X @ C_p
-    D = C[:, :n_occ] @ C[:, :n_occ].T  # alpha=beta density (total P = 2D)
-
-    fock_list: List[np.ndarray] = []
-    err_list: List[np.ndarray] = []
-    F_prev: Optional[np.ndarray] = None
-    e_old = 0.0
-    err_norm = 1.0
-
-    for it in range(max_iter):
-        J = np.einsum("ijkl,kl->ij", eri, D, optimize=True)
-        K = np.einsum("ikjl,kl->ij", eri, D, optimize=True)
-        F = H + 2.0 * J - K
-
-        e_elec = float(np.sum(D * (H + F)))
-        e_tot = e_elec + e_nuc
-
-        # Pulay DIIS error vector: FPS - SPF in orthogonal basis
-        err = X.T @ (F @ D @ S - S @ D @ F) @ X
-        err_norm = float(np.linalg.norm(err))
-
-        if it > 0 and abs(e_tot - e_old) < tol and err_norm < tol * 10:
+    densities = initial_densities or [_density(C, n) for C, n in zip(orbitals, occ)]
+    converged = False
+    history = []
+    previous = None
+    restart = 0
+    e_old = np.inf
+    residual_tol = 10 * tol
+    for it in range(1, max_iter + 1):
+        focks, energy, error = _fock_energy(ints, densities, X)
+        if (it > 1 and abs(energy - e_old) < tol and np.linalg.norm(error) < residual_tol):
+            converged = True
             break
-        e_old = e_tot
-
-        if it < 4 and F_prev is not None:
-            F_diis = 0.5 * F + 0.5 * F_prev
-            F_prev = F_diis
+        e_old = energy
+        # Restart stalled DIIS with a level shift on the virtual subspace
+        # (equivalently a negative shift on occupied orbitals).
+        if it in (31, 71):
+            history.clear()
+            restart = it - 1
+        shift = level_shift or (0.0 if it <= 30 else (0.3 if it <= 70 else 0.8))
+        trial = focks
+        if shift:
+            trial = focks - shift * np.array([S @ D @ S for D in densities])
+        if 1 < it - restart <= 4:
+            trial = 0.5 * (trial + previous)
         else:
-            F_prev = F
-            fock_list.append(F)
-            err_list.append(err.ravel())
-            if len(fock_list) > 8:
-                fock_list.pop(0)
-                err_list.pop(0)
+            trial = _diis(history, trial, error)
+        previous = trial
+        orbitals = [X @ eigh(X.T @ F @ X)[1] for F in trial]
+        densities = [_density(C, n) for C, n in zip(orbitals, occ)]
 
-            if len(fock_list) >= 2 and err_norm < 1.0:
-                m = len(fock_list)
-                B = np.empty((m + 1, m + 1), dtype=np.float64)
-                B[-1, :] = -1.0
-                B[:, -1] = -1.0
-                B[-1, -1] = 0.0
-                for a in range(m):
-                    for b in range(a, m):
-                        B[a, b] = B[b, a] = float(np.dot(err_list[a], err_list[b]))
-                rhs = np.zeros(m + 1, dtype=np.float64)
-                rhs[-1] = -1.0
-                try:
-                    coeffs = np.linalg.solve(B, rhs)[:-1]
-                    F_diis = sum(c * f for c, f in zip(coeffs, fock_list))
-                except np.linalg.LinAlgError:
-                    F_diis = F
-            else:
-                F_diis = F
-
-        eps, C_p = eigh(X.T @ F_diis @ X)
-        C = X @ C_p
-        D = C[:, :n_occ] @ C[:, :n_occ].T
-
-    # Recompute exact canonical orbitals & expectations at convergence
-    J = np.einsum("ijkl,kl->ij", eri, D, optimize=True)
-    K = np.einsum("ikjl,kl->ij", eri, D, optimize=True)
-    F = H + 2.0 * J - K
-    eps, C_p = eigh(X.T @ F @ X)
-    C = X @ C_p
-    D = C[:, :n_occ] @ C[:, :n_occ].T
-    J = np.einsum("ijkl,kl->ij", eri, D, optimize=True)
-    K = np.einsum("ikjl,kl->ij", eri, D, optimize=True)
-    F = H + 2.0 * J - K
-
-    e_elec = float(np.sum(D * (H + F)))
-    e_tot = e_elec + e_nuc
-    kin = float(2.0 * np.sum(D * T))
-    pot = e_tot - kin
-
-    return {
-        "E_tot": e_tot,
-        "E_elec": e_elec,
-        "T_exp": kin,
-        "V_exp": pot,
-        "C": C,
-        "eps": eps,
-        "D": D,
-        "converged": err_norm < 1e-7,
-    }
+    focks, before, _ = _fock_energy(ints, densities, X)
+    orbitals = [_canonicalize(C, F, n) for C, F, n in zip(orbitals, focks, occ)]
+    densities = [_density(C, n) for C, n in zip(orbitals, occ)]
+    focks, energy, error = _fock_energy(ints, densities, X)
+    err_norm = float(np.linalg.norm(error))
+    eps = [np.diag(C.T @ F @ C) for C, F in zip(orbitals, focks)]
+    residual = 0.0
+    for C, D, F, ev, n in zip(orbitals, densities, focks, eps, occ):
+        _check_orbitals(C, S, D, n)
+        residual = max(residual, float(np.linalg.norm(X.T @ (F @ C - (S @ C) * ev))))
+    total = (2 if len(occ) == 1 else 1) * sum(densities)
+    particle_number = float(np.trace(total @ S))
+    expected = 2 * occ[0] if len(occ) == 1 else sum(occ)
+    if not np.isclose(particle_number, expected, atol=1e-8, rtol=0):
+        raise RuntimeError("Incorrect total particle number")
+    kin = float(np.sum(total * ints["T"]))
+    converged = bool(converged and abs(energy - e_old) < tol and abs(energy - before) < tol
+                     and err_norm < residual_tol and residual < residual_tol)
+    result = dict(E_tot=energy, E_elec=energy - ints["E_nuc"], T_exp=kin, V_exp=energy - kin,
+                  converged=converged, iterations=it, err_norm=err_norm, commutator_norm=err_norm,
+                  canonical_residual=residual, particle_number=particle_number)
+    for n, ev in zip(occ, eps):
+        if 0 < n < len(ev) and ev[n] < ev[n-1] - residual_tol:
+            result["converged"] = False
+    if len(occ) == 1:
+        n = occ[0]
+        gap = float(eps[0][n] - eps[0][n-1]) if n < len(eps[0]) else None
+        result.update(C=orbitals[0], D=densities[0], F=focks[0], eps=eps[0], homo_lumo_gap=gap)
+    else:
+        na, nb = occ
+        overlap = orbitals[0][:, :na].T @ S @ orbitals[1][:, :nb]
+        spin = 0.5 * abs(na - nb)
+        s2 = spin * (spin + 1) + min(na, nb) - float(np.sum(overlap**2))
+        result.update(C_a=orbitals[0], C_b=orbitals[1], Da=densities[0], Db=densities[1],
+                      Fa=focks[0], Fb=focks[1], eps_a=eps[0], eps_b=eps[1], S2=s2)
+    return result
 
 
-def run_uhf(
-    ints: Dict[str, np.ndarray | float],
-    n_alpha: int,
-    n_beta: int,
-    mix_homo_lumo: float = 0.0,
-    C_init: Optional[np.ndarray] = None,
-    staggered_field: float = 0.0,
-    sad_occ: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
-    max_iter: int = 250,
-    tol: float = 1e-11,
-) -> Dict[str, np.ndarray | float]:
-    """Unrestricted Hartree-Fock with HOMO-LUMO rotation, staggered Zeeman, or SAD initial guess."""
+def run_rhf(ints, n_elec: int, max_iter: int = 120, tol: float = 1e-11, C_init=None):
+    """Closed-shell RHF. C_init may be an adjacent-geometry MO guess."""
+    if n_elec <= 0 or n_elec % 2:
+        raise ValueError("RHF requires a positive even electron count")
+    n = n_elec // 2
     S = ints["S"]
-    T = ints["T"]
-    H = ints["H_core"]
-    eri = ints["eri"]
-    e_nuc = float(ints["E_nuc"])
-
-    X = _orthogonalizer(S)
-    Da_sad = Db_sad = None
-    if sad_occ is not None and "basis_atom_idx" in ints:
-        # Superposition of Atomic Densities (SAD) with antiferromagnetic radical alignment
-        a_idx = ints["basis_atom_idx"]
-        Da_sad = np.zeros_like(S)
-        Db_sad = np.zeros_like(S)
-        for atom_id, (na_at, nb_at) in enumerate(sad_occ):
-            mask = np.where(a_idx == atom_id)[0]
-            S_sub = S[np.ix_(mask, mask)]
-            H_sub = H[np.ix_(mask, mask)]
-            X_sub = _orthogonalizer(S_sub)
-            _, C_sub_p = eigh(X_sub.T @ H_sub @ X_sub)
-            C_sub = X_sub @ C_sub_p
-            if na_at > 0:
-                Da_sad[np.ix_(mask, mask)] = C_sub[:, :na_at] @ C_sub[:, :na_at].T
-            if nb_at > 0:
-                Db_sad[np.ix_(mask, mask)] = C_sub[:, :nb_at] @ C_sub[:, :nb_at].T
-        C_a = X.copy()
-        C_b = X.copy()
-    elif staggered_field != 0.0 and "basis_atom_idx" in ints:
-        a_idx = ints["basis_atom_idx"]
-        signs = np.where(a_idx == 0, -1.0, 1.0)
-        V_z = staggered_field * (S * (0.5 * (signs[:, None] + signs[None, :])))
-        _, Ca_p = eigh(X.T @ (H + V_z) @ X)
-        _, Cb_p = eigh(X.T @ (H - V_z) @ X)
-        C_a = X @ Ca_p
-        C_b = X @ Cb_p
-    elif C_init is not None:
-        C_a = C_init.copy()
-        C_b = C_init.copy()
+    X = _orthogonalizer(S, n_required=n)
+    if C_init is not None:
+        # Reorthogonalize in the new metric and complete the virtual space.
+        Q, _ = np.linalg.qr(X.T @ S @ C_init[:, :n], mode="complete")
+        C = X @ Q
     else:
-        _, C_p = eigh(X.T @ H @ X)
-        C_a = X @ C_p
-        C_b = C_a.copy()
+        H = ints["H_core"]
+        if ints.get("atomic_numbers") == (1, 1):
+            # Split degenerate atomic pairs only in the guess, favoring
+            # gerade combinations under center exchange and spatial inversion.
+            parity = ints["basis_parity"]
+            swap = np.roll(np.diag(parity), len(S) // 2, axis=1)
+            H = H - 1e-4 * S @ swap
+        C = X @ eigh(X.T @ H @ X)[1]
+    lih = n == 2 and ints.get("atomic_numbers") in ((3, 1), (1, 3))
+    budget = min(max_iter, 80) if lih else max_iter
+    result = _scf(ints, X, (n,), [C], budget, tol)
+    remaining = max_iter - result["iterations"]
+    if lih and not result["converged"] and remaining > 0:
+        # The ionic core guess can be stationary with an inverted gap at
+        # dissociation. Start instead with a delocalized Li 2s + H 1s pair.
+        idx = ints["basis_atom_idx"]
+        fragments = []
+        for Z in (3, 1):
+            atom = ints["atomic_numbers"].index(Z)
+            mask = np.flatnonzero(idx == atom)
+            block = np.ix_(mask, mask)
+            Y = _orthogonalizer(S[block], n_required=2 if Z == 3 else 1)
+            local = Y @ eigh(Y.T @ ints["H_core"][block] @ Y)[1]
+            full = np.zeros((len(S), local.shape[1]))
+            full[mask] = local
+            fragments.append(full)
+        li, h = fragments
+        val = li[:, 1]
+        if val @ S @ h[:, 0] < 0:
+            val = -val
+        guess = np.column_stack((li[:, 0], val + h[:, 0]))
+        Q, _ = np.linalg.qr(X.T @ S @ guess, mode="complete")
+        retry = _scf(ints, X, (n,), [X @ Q], remaining, tol, level_shift=0.5)
+        retry["iterations"] += result["iterations"]
+        return retry
+    return result
 
-    if Da_sad is not None:
-        Da, Db = Da_sad, Db_sad
-    else:
-        if staggered_field == 0.0 and mix_homo_lumo > 0.0 and n_alpha == n_beta and n_alpha > 0 and C_a.shape[1] > n_alpha:
-            theta = mix_homo_lumo
-            h_idx = n_alpha - 1
-            l_idx = n_alpha
-            c_h = C_a[:, h_idx].copy()
-            c_l = C_a[:, l_idx].copy()
-            C_a[:, h_idx] = np.cos(theta) * c_h + np.sin(theta) * c_l
-            C_b[:, h_idx] = np.cos(theta) * c_h - np.sin(theta) * c_l
-        Da = C_a[:, :n_alpha] @ C_a[:, :n_alpha].T if n_alpha > 0 else np.zeros_like(S)
-        Db = C_b[:, :n_beta] @ C_b[:, :n_beta].T if n_beta > 0 else np.zeros_like(S)
 
-    fa_hist, fb_hist, err_hist = [], [], []
-    Fa_prev, Fb_prev = None, None
-    e_old = 0.0
-    err_norm = 1.0
+@lru_cache(maxsize=32)
+def _atomic_uhf(Z, basis, path, na, nb):
+    from integrals import compute_molecular_integrals
+    atom = compute_molecular_integrals([(Z, [0, 0, 0])], basis, path)
+    result = run_uhf(atom, na, nb)
+    if not result["converged"]:
+        raise RuntimeError(f"Atomic UHF failed for Z={Z}, {basis}")
+    return result["Da"], result["Db"]
 
-    for it in range(max_iter):
-        Dt = Da + Db
-        Jt = np.einsum("ijkl,kl->ij", eri, Dt, optimize=True)
-        Ka = np.einsum("ikjl,kl->ij", eri, Da, optimize=True)
-        Kb = np.einsum("ikjl,kl->ij", eri, Db, optimize=True)
-        Fa = H + Jt - Ka
-        Fb = H + Jt - Kb
 
-        e_elec = 0.5 * float(np.sum(Dt * H) + np.sum(Da * Fa) + np.sum(Db * Fb))
-        e_tot = e_elec + e_nuc
-
-        ea = X.T @ (Fa @ Da @ S - S @ Da @ Fa) @ X
-        eb = X.T @ (Fb @ Db @ S - S @ Db @ Fb) @ X
-        err = np.concatenate([ea.ravel(), eb.ravel()])
-        err_norm = float(np.linalg.norm(err))
-
-        if it > 0 and abs(e_tot - e_old) < tol and err_norm < tol * 20:
-            break
-        e_old = e_tot
-
-        # Use gentle Fock damping for early iterations to prevent DIIS jumping to excited states
-        if it < 4 and Fa_prev is not None:
-            Fa_use = 0.5 * Fa + 0.5 * Fa_prev
-            Fb_use = 0.5 * Fb + 0.5 * Fb_prev
-            Fa_prev, Fb_prev = Fa_use, Fb_use
+def _embed_fragments(ints, occupations, atomic):
+    S = ints["S"]
+    Da, Db = np.zeros_like(S), np.zeros_like(S)
+    if len(occupations) != len(np.unique(ints["basis_atom_idx"])):
+        raise ValueError("Expected one spin occupation pair per atom")
+    for i, (na, nb) in enumerate(occupations):
+        idx = np.flatnonzero(ints["basis_atom_idx"] == i)
+        block = np.ix_(idx, idx)
+        if atomic:
+            Z = ints["atomic_numbers"][i]
+            Da[block], Db[block] = _atomic_uhf(Z, ints["basis_name"], ints["basis_json_path"], na, nb)
         else:
-            Fa_prev, Fb_prev = Fa, Fb
-            fa_hist.append(Fa)
-            fb_hist.append(Fb)
-            err_hist.append(err)
-            if len(fa_hist) > 8:
-                fa_hist.pop(0)
-                fb_hist.pop(0)
-                err_hist.pop(0)
+            X = _orthogonalizer(S[block], n_required=max(na, nb))
+            C = X @ eigh(X.T @ ints["H_core"][block] @ X)[1]
+            Da[block], Db[block] = _density(C, na), _density(C, nb)
+    return Da, Db
 
-            if len(fa_hist) >= 2 and err_norm < 1.0:
-                m = len(fa_hist)
-                B = np.empty((m + 1, m + 1), dtype=np.float64)
-                B[-1, :] = -1.0
-                B[:, -1] = -1.0
-                B[-1, -1] = 0.0
-                for a in range(m):
-                    for b in range(a, m):
-                        B[a, b] = B[b, a] = float(np.dot(err_hist[a], err_hist[b]))
-                rhs = np.zeros(m + 1, dtype=np.float64)
-                rhs[-1] = -1.0
-                try:
-                    coeffs = np.linalg.solve(B, rhs)[:-1]
-                    Fa_use = sum(c * f for c, f in zip(coeffs, fa_hist))
-                    Fb_use = sum(c * f for c, f in zip(coeffs, fb_hist))
-                except np.linalg.LinAlgError:
-                    Fa_use, Fb_use = Fa, Fb
-            else:
-                Fa_use, Fb_use = Fa, Fb
 
-        eps_a, Ca_p = eigh(X.T @ Fa_use @ X)
-        eps_b, Cb_p = eigh(X.T @ Fb_use @ X)
-        C_a = X @ Ca_p
-        C_b = X @ Cb_p
-        Da = C_a[:, :n_alpha] @ C_a[:, :n_alpha].T if n_alpha > 0 else np.zeros_like(S)
-        Db = C_b[:, :n_beta] @ C_b[:, :n_beta].T if n_beta > 0 else np.zeros_like(S)
+def fragment_core_guess(ints, occupations):
+    """Embed eigenstates of diagonal blocks of the molecular core Hamiltonian."""
+    return _embed_fragments(ints, occupations, atomic=False)
 
-    # Exact <S^2> = S_exact(S_exact+1) + N_beta - Tr(S_ab S_ab^T)
-    s_exact = 0.5 * abs(n_alpha - n_beta)
-    if n_alpha > 0 and n_beta > 0:
-        S_ab = C_a[:, :n_alpha].T @ S @ C_b[:, :n_beta]
-        s2 = s_exact * (s_exact + 1.0) + min(n_alpha, n_beta) - float(np.sum(S_ab * S_ab))
+
+def atomic_sad_guess(ints, occupations):
+    """Embed isolated-atom UHF spin densities, e.g. Li(alpha) + H(beta)."""
+    return _embed_fragments(ints, occupations, atomic=True)
+
+
+def run_uhf(ints, n_alpha: int, n_beta: int, mix_homo_lumo: float = 0.0,
+            C_init=None, staggered_field: float = 0.0, sad_occ=None,
+            max_iter: int = 250, tol: float = 1e-11, fragment_occ=None):
+    """Unrestricted SCF with orbital rotation, staggered field or fragment guesses."""
+    if min(n_alpha, n_beta) < 0 or n_alpha + n_beta == 0:
+        raise ValueError("Invalid UHF occupations")
+    S, H = ints["S"], ints["H_core"]
+    X = _orthogonalizer(S, n_required=max(n_alpha, n_beta))
+    densities = None
+    occ = (n_alpha, n_beta)
+    if sad_occ is not None or fragment_occ is not None:
+        occupations = sad_occ if sad_occ is not None else fragment_occ
+        if tuple(np.sum(occupations, axis=0)) != occ:
+            raise ValueError("Fragment and molecular spin occupations disagree")
+        guess = atomic_sad_guess if sad_occ is not None else fragment_core_guess
+        densities = guess(ints, occupations)
+        Ca = Cb = X
+    elif staggered_field:
+        signs = np.where(ints["basis_atom_idx"] == 0, -1.0, 1.0)
+        field = 0.5 * staggered_field * S * (signs[:, None] + signs[None, :])
+        Ca = X @ eigh(X.T @ (H + field) @ X)[1]
+        Cb = X @ eigh(X.T @ (H - field) @ X)[1]
     else:
-        s2 = s_exact * (s_exact + 1.0)
-
-    kin = float(np.sum((Da + Db) * T))
-    pot = e_tot - kin
-    return {
-        "E_tot": e_tot,
-        "E_elec": e_elec,
-        "T_exp": kin,
-        "V_exp": pot,
-        "S2": s2,
-        "C_a": C_a,
-        "C_b": C_b,
-        "Da": Da,
-        "Db": Db,
-        "converged": err_norm < 1e-6,
-    }
+        if C_init is None and mix_homo_lumo and n_alpha == n_beta:
+            # Rotate RHF frontier orbitals, not arbitrary vectors in a
+            # degenerate atomic core eigenspace at dissociation.
+            reference = run_rhf(ints, n_alpha + n_beta, tol=tol)
+            if not reference["converged"]:
+                raise RuntimeError("Cannot rotate unconverged RHF orbitals")
+            C_init = reference["C"]
+        Ca = C_init.copy() if C_init is not None else X @ eigh(X.T @ H @ X)[1]
+        Cb = Ca.copy()
+        if mix_homo_lumo and n_alpha == n_beta and 0 < n_alpha < Ca.shape[1]:
+            h, l = n_alpha - 1, n_alpha
+            ch = np.cos(mix_homo_lumo) * Ca[:, h]
+            cl = np.sin(mix_homo_lumo) * Ca[:, l]
+            Ca[:, h], Cb[:, h] = ch + cl, ch - cl
+    return _scf(ints, X, occ, [Ca, Cb], max_iter, tol, densities)
 
 
 def ao_to_mo(ints: Dict[str, np.ndarray | float], C: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -303,8 +296,8 @@ def run_mp2(
     rhf_res: Dict[str, np.ndarray | float],
     n_elec: int,
     n_frozen: int = 0,
-) -> Dict[str, float]:
-    """Restricted MP2 correlation energy on top of RHF reference."""
+) -> Dict[str, float | None]:
+    """Restricted MP2 correlation energy and smallest absolute denominator (Eh)."""
     n_occ = n_elec // 2
     C = rhf_res["C"]
     eps = rhf_res["eps"]
@@ -320,9 +313,13 @@ def run_mp2(
         - eps[None, v, None, None]
         - eps[None, None, None, v]
     )
+    min_denom = float(np.min(np.abs(denom))) if denom.size else None
+    if min_denom is not None and (min_denom == 0 or not math.isfinite(min_denom)):
+        raise ValueError("Singular MP2 energy denominator")
     e_corr = float(np.sum(g_ovov * (2.0 * g_ovov - g_ovov.transpose(0, 3, 2, 1)) / denom))
     return {
         "E_corr": e_corr,
+        "min_denom": min_denom,
         "E_tot": float(rhf_res["E_tot"]) + e_corr,
     }
 
@@ -362,6 +359,13 @@ def _build_string_transitions(n_orb: int, n_elec: int) -> Tuple[List[int], List[
     return strings, trans
 
 
+def _check_ci_residual(H, eigenvalues, vectors):
+    residuals = [np.linalg.norm(H @ c - e * c) for e, c in zip(eigenvalues, vectors.T)]
+    if not np.all(np.isfinite(residuals)) or max(residuals) > 1e-8:
+        raise RuntimeError(f"FCI eigenvector residuals too large: {residuals}")
+    return float(max(residuals))
+
+
 def run_fci(
     ints: Dict[str, np.ndarray | float],
     C_mo: np.ndarray,
@@ -381,6 +385,11 @@ def run_fci(
     h_full, t_full, g_full = ao_to_mo(ints, C_mo)
     e_nuc = float(ints["E_nuc"])
     n_mo = C_mo.shape[1]
+
+    if not 0 <= n_frozen <= min(n_alpha, n_beta) or max(n_alpha, n_beta) > n_mo:
+        raise ValueError("Invalid electron or frozen-core count for FCI")
+    if n_roots < 1:
+        raise ValueError("FCI requires at least one root")
 
     # Frozen-core reduction
     core = slice(0, n_frozen)
@@ -416,7 +425,8 @@ def run_fci(
             + np.einsum("jl,ik->ijkl", h_act, eye)
             + g_act.transpose(0, 2, 1, 3)
         ).reshape(dim, dim)
-        eigvals, eigvecs = eigh(H_mat)
+        eigvals, eigvecs = eigh(H_mat, subset_by_index=(0, min(n_roots, dim) - 1))
+        residual = _check_ci_residual(H_mat, eigvals, eigvecs)
         c0 = eigvecs[:, 0].reshape(M, M)
         # Exact 1-RDM in active MO basis: gamma_{pq} = (C C^T + C^T C)_{pq}
         rdm1_act = c0 @ c0.T + c0.T @ c0
@@ -430,6 +440,7 @@ def run_fci(
             "rdm1_act": rdm1_act,
             "ci_vec": c0,
             "n_det": dim,
+            "eigen_residual": residual,
             "roots": eigvals[:n_roots] + e_core,
         }
 
@@ -498,7 +509,7 @@ def run_fci(
                 sigma[:, d] += F_pq[:, s] * ph[None, :]
         return sigma.ravel()
 
-    # Exact diagonal preconditioner / initial guess = HF determinant (index 0,0)
+    # Initial guess = HF determinant (index 0,0)
     H_op = LinearOperator((dim, dim), matvec=matvec, dtype=np.float64)
     v0 = np.zeros(dim, dtype=np.float64)
     v0[0] = 1.0
@@ -518,6 +529,7 @@ def run_fci(
         c0 = eigvecs[:, 0].reshape(n_a_det, n_b_det)
         roots = eigvals[:n_roots] + e_core
 
+    residual = _check_ci_residual(H_op, eigvals[:n_roots], eigvecs[:, :n_roots])
     # Exact 1-RDM in active MO basis: gamma_{pq} = <c0 | E_{pq} | c0>
     rdm1_act = np.zeros((M, M), dtype=np.float64)
     for p in range(M):
@@ -537,4 +549,5 @@ def run_fci(
         "ci_vec": c0,
         "n_det": dim,
         "roots": roots,
+        "eigen_residual": residual,
     }

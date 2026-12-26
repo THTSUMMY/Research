@@ -10,9 +10,9 @@ import math
 from typing import Dict, List, Tuple
 
 import numpy as np
-from scipy.interpolate import CubicSpline
+from scipy.interpolate import CubicSpline, CubicHermiteSpline, PchipInterpolator
 from scipy.linalg import eigh
-from scipy.optimize import minimize_scalar
+from scipy.special import logsumexp
 
 # CODATA 2018/2022 exact SI physical constants
 H_PLANCK = 6.62607015e-34        # J s
@@ -33,25 +33,55 @@ HARTREE_TO_EV = HARTREE_J / 1.602176634e-19            # 27.211386246 eV
 HARTREE_TO_CM1 = HARTREE_J / (H_PLANCK * C_LIGHT * 100.0)  # 219474.631363 cm^-1
 P_STD = 1.0e5  # 1 bar standard pressure (NIST-JANAF convention)
 
-# Exact isotopic masses (Da)
+# Neutral isotopic atomic masses (Da), including bound electrons.
+MASS_CONVENTION = "atomic_mass"
 MASS_H1 = 1.00782503223
 MASS_LI7 = 7.0160034366
 
 
+def _require_positive(**values):
+    for name, value in values.items():
+        if not np.all(np.isfinite(value) & (np.asarray(value) > 0)):
+            raise ValueError(f"{name} must be finite and positive")
+
+
 def reduced_mass_au(m1_da: float, m2_da: float) -> float:
+    _require_positive(m1=m1_da, m2=m2_da)
     return (m1_da * m2_da / (m1_da + m2_da)) * AMU_TO_ME
 
 
 def build_pes_interpolator(R_grid: np.ndarray, E_grid: np.ndarray, E_asymp: float):
-    """
-    Construct a smooth, physically well-behaved PES interpolator V(R) in Hartree:
-    - Natural/not-a-knot CubicSpline inside [R_min, R_max]
-    - Exponential repulsive wall for R < R_min
-    - Exponential decay to E_asymp for R > R_max
-    """
-    R_grid = np.asarray(R_grid, dtype=np.float64)
-    E_grid = np.asarray(E_grid, dtype=np.float64)
-    cs = CubicSpline(R_grid, E_grid, bc_type="not-a-knot")
+    """Local cubic well smoothly joined (C1) to a shape-preserving PCHIP tail."""
+    R_grid = np.asarray(R_grid, dtype=float)
+    E_grid = np.asarray(E_grid, dtype=float)
+    if (R_grid.ndim != 1 or R_grid.shape != E_grid.shape or len(R_grid) < 4
+            or not np.all(np.diff(R_grid) > 0) or not np.isfinite(E_asymp)):
+        raise ValueError("Invalid PES grid or dissociation limit")
+    i = int(np.argmin(E_grid))
+    if not 0 < i < len(R_grid) - 1:
+        raise ValueError("PES minimum must be interior")
+    # Match PCHIP slopes from the join onward. The single preceding
+    # Hermite interval interpolates both the well and tail tangents.
+    join = min(i + 4, len(R_grid) - 1)
+    end = min(join + 2, len(R_grid))
+    well = CubicSpline(R_grid[:end], E_grid[:end])
+    slopes = PchipInterpolator(R_grid, E_grid)(R_grid, 1)
+    slopes[:join] = well(R_grid[:join], 1)
+    cs = CubicHermiteSpline(R_grid, E_grid, slopes, extrapolate=False)
+    roots = cs.derivative().roots(extrapolate=False)
+    minima = [r for r in roots if R_grid[i-1] <= r <= R_grid[i+1] and cs(r, 2) > 0]
+    if not minima:
+        raise ValueError("No equilibrium minimum with positive curvature")
+    R_e = float(min(minima, key=cs))
+    E_min, k_e = float(cs(R_e)), float(cs(R_e, 2))
+    if not np.isfinite(k_e) or k_e <= 0:
+        raise ValueError("Equilibrium curvature must be finite and positive")
+    # Test all extrema and knots, including the continuation to dissociation.
+    # A running maximum also catches cumulative decreases across flat knots.
+    critical = np.unique(np.r_[R_e, R_grid[R_grid > R_e], roots[roots > R_e]])
+    values = np.r_[cs(critical), E_asymp]
+    if not np.isfinite(values).all() or np.any(np.maximum.accumulate(values) - values > 1e-10):
+        raise ValueError("Nonmonotone dissociation side or spurious secondary well")
 
     R_min, R_max = float(R_grid[0]), float(R_grid[-1])
     # Fit short-range exponential decay parameter from first two points
@@ -85,15 +115,6 @@ def build_pes_interpolator(R_grid: np.ndarray, E_grid: np.ndarray, E_asymp: floa
             out[right] = E_asymp + diff_right * np.exp(-alpha_tail * dr)
         return out
 
-    # Locate equilibrium minimum R_e and E_min
-    idx_min = int(np.argmin(E_grid))
-    a = R_grid[max(0, idx_min - 2)]
-    b = R_grid[min(len(R_grid) - 1, idx_min + 2)]
-    opt = minimize_scalar(lambda r: float(cs(r)), bounds=(a, b), method="bounded")
-    R_e = float(opt.x)
-    E_min = float(opt.fun)
-    k_e = float(cs(R_e, 2))  # d^2E/dR^2 in Hartree/Bohr^2
-
     return V_func, cs, R_e, E_min, k_e
 
 
@@ -104,14 +125,16 @@ def solve_rovibrational_dvr(
     R_min: float = 0.4,
     R_max: float = 12.0,
     n_grid: int = 300,
-    J_max: int = 45,
+    J_hard_limit: int = 120,
+    binding_tolerance: float = 1e-6,
+    tail_points: int = 5,
+    tail_tolerance: float = 1e-5,
 ) -> Dict[str, object]:
-    """
-    Solve the exact 1D radial nuclear Schrodinger equation for J = 0 .. J_max
-    using Colbert-Miller sinc-DVR.
-    Returns all bound rovibrational levels E_{v,J} < E_asymp (in Hartree),
-    plus spectroscopic constants (omega_e_anharm, B_0, ZPE, D_0).
-    """
+    """Bound sinc-DVR states. Energies and binding_tolerance are in Hartree."""
+    _require_positive(mu_au=mu_au, R_min=R_min, R_max=R_max, tail_tolerance=tail_tolerance)
+    if (R_min >= R_max or not 0 < tail_points < n_grid or J_hard_limit < 0
+            or not np.isfinite(binding_tolerance) or binding_tolerance < 0 or not np.isfinite(E_asymp)):
+        raise ValueError("Invalid DVR grid, binding tolerance or cutoff")
     R = np.linspace(R_min, R_max, n_grid)
     dR = R[1] - R[0]
 
@@ -128,26 +151,41 @@ def solve_rovibrational_dvr(
     levels: List[Tuple[int, int, float]] = []  # (v, J, E_hartree)
     j0_levels: List[float] = []
 
-    for J in range(J_max + 1):
+    cutoff = E_asymp - binding_tolerance
+    max_tail = 0.0
+    for J in range(J_hard_limit + 1):
         V_eff = V0 + J * (J + 1) / (2.0 * mu_au * R * R)
         H = T + np.diag(V_eff)
-        evals = eigh(H, eigvals_only=True)
-        # Keep strictly bound states well below dissociation threshold
-        bound = evals[evals < E_asymp - 1e-6]
+        evals, vectors = eigh(H, subset_by_value=(-np.inf, cutoff))
+        bound = evals[evals < cutoff]
         if len(bound) == 0:
             break
-        for v, e_val in enumerate(bound):
-            levels.append((v, J, float(e_val)))
+        if J == J_hard_limit:
+            raise RuntimeError(f"Bound states remain at J_hard_limit={J}")
+        # DVR eigenvectors already include the quadrature normalization.
+        tails = np.sum(vectors[-tail_points:, :len(bound)]**2, axis=0)
+        max_tail = max(max_tail, float(tails.max()))
+        if max_tail > tail_tolerance:
+            raise RuntimeError(f"DVR outer boundary probability {max_tail:.3e} at J={J}, "
+                               f"v={tails.argmax()} exceeds {tail_tolerance:g}. Increase R_max")
+        levels.extend((v, J, float(e)) for v, e in enumerate(bound))
         if J == 0:
-            j0_levels = [float(x) for x in bound]
+            j0_levels = bound.tolist()
+    if not j0_levels:
+        raise RuntimeError("No bound J=0 states on the DVR grid")
+    first_unbound = J
 
     E_00 = j0_levels[0]
     E_10 = j0_levels[1] if len(j0_levels) > 1 else math.nan
     E_20 = j0_levels[2] if len(j0_levels) > 2 else math.nan
 
-    # Extract J=1, v=0 for rotational constant B_0 = (E_{0,1} - E_{0,0}) / 2
-    e_01_list = [e for (v, J, e) in levels if v == 0 and J == 1]
-    B_0_au = 0.5 * (e_01_list[0] - E_00) if e_01_list else math.nan
+    # Fit E(0,J) - E(0,0) = B_0 x - D_0_rot x^2, x = J(J+1).
+    rot = np.array([e for v, J, e in levels if v == 0 and J <= 3]) - E_00
+    B_eff = rot[1] / 2 if len(rot) >= 2 else math.nan
+    B_0_au = D_rot = math.nan
+    if len(rot) == 4:
+        x = np.array([0., 2., 6., 12.])
+        B_0_au, D_rot = np.linalg.lstsq(np.column_stack((x, -x**2)), rot, rcond=None)[0]
 
     # Dunham-style fundamental nu_01 and anharmonicity omega_e x_e
     nu_01_cm1 = (E_10 - E_00) * HARTREE_TO_CM1 if not math.isnan(E_10) else math.nan
@@ -157,6 +195,18 @@ def solve_rovibrational_dvr(
 
     return {
         "levels": levels,
+        "J_max_bound": first_unbound - 1,
+        "J_first_unbound": first_unbound,
+        "rotational_cutoff_converged": True,
+        "binding_tolerance": binding_tolerance,
+        "max_tail_probability": max_tail,
+        "tail_tolerance": tail_tolerance,
+        "tail_points": tail_points,
+        "mass_convention": MASS_CONVENTION,
+        "B_0_eff_cm1": B_eff * HARTREE_TO_CM1,
+        "D_0_rot_cm1": D_rot * HARTREE_TO_CM1,
+        "we_3level_cm1": we_anharm_cm1,
+        "wexe_3level_cm1": wexe_cm1,
         "j0_levels": j0_levels,
         "E_00": E_00,
         "nu_01_cm1": nu_01_cm1,
@@ -184,43 +234,36 @@ def _partition_thermo(
       S_int_practical (J/(mol K), subtracting R*ln(g_nuc_total)).
     """
     T_arr = np.asarray(T_array, dtype=np.float64)
+    _require_positive(T=T_arr, g_nuc_total=g_nuc_total)
+    if not levels or T_arr.ndim != 1 or not T_arr.size:
+        raise ValueError("Expected levels and a nonempty temperature vector")
     eps_J = np.array([(e - E_ref) * HARTREE_J for (_, _, e) in levels], dtype=np.float64)
     deg = np.array([weight_fn(J) * (2 * J + 1) for (_, J, _) in levels], dtype=np.float64)
     mask = deg > 0
     eps_J = eps_J[mask]
     deg = deg[mask]
 
-    Z = np.empty_like(T_arr)
-    U_int = np.empty_like(T_arr)
-    CV_int = np.empty_like(T_arr)
-    S_tot = np.empty_like(T_arr)
-    S_prac = np.empty_like(T_arr)
-
-    for idx, T in enumerate(T_arr):
-        beta = 1.0 / (K_B * T)
-        # Shift by minimum energy in the selected manifold for overflow-free exp
-        e_min = float(np.min(eps_J))
-        x = -beta * (eps_J - e_min)
-        w = deg * np.exp(np.clip(x, -700.0, 0.0))
-        z_shift = float(np.sum(w))
-        p = w / z_shift
-
-        # Absolute averages relative to E_ref
-        e1 = float(np.sum(p * eps_J))
-        e2 = float(np.sum(p * (eps_J - e1) ** 2))
-
-        ln_Z = math.log(z_shift) - beta * e_min
-        Z[idx] = math.exp(min(ln_Z, 700.0))
-        U_int[idx] = (N_A * e1) / 1000.0  # kJ/mol
-        CV_int[idx] = N_A * e2 / (K_B * T * T)  # J/(mol K)
-        # Total entropy S = R*(ln Z + beta*<E>) = R*(ln z_shift + beta*(<E> - e_min))
-        s_total = R_GAS * (math.log(z_shift) + beta * (e1 - e_min))
-        S_tot[idx] = s_total
-        S_prac[idx] = s_total - R_GAS * math.log(g_nuc_total)
-
+    if not deg.size or not np.isfinite(eps_J).all():
+        raise ValueError("Empty or invalid statistical manifold")
+    e_min = eps_J.min()
+    excitation = eps_J - e_min
+    beta = 1 / (K_B * T_arr)
+    log_weights = np.log(deg) - beta[:, None] * excitation
+    log_shift = logsumexp(log_weights, axis=1)
+    log_Z = log_shift - beta * e_min
+    probabilities = np.exp(log_weights - log_shift[:, None])
+    average = probabilities @ excitation
+    variance = np.sum(probabilities * (excitation - average[:, None])**2, axis=1)
+    U_int = N_A * (average + e_min) / 1000
+    CV_int = R_GAS * beta**2 * variance
+    S_tot = R_GAS * (log_shift + beta * average)
+    S_prac = S_tot - R_GAS * math.log(g_nuc_total)
+    with np.errstate(over="ignore"):
+        Z = np.exp(log_Z)
     return {
         "T": T_arr,
         "Z": Z,
+        "log_Z": log_Z,
         "U_int_kJmol": U_int,
         "CV_int_JmolK": CV_int,
         "S_int_total_JmolK": S_tot,
@@ -230,6 +273,7 @@ def _partition_thermo(
 
 def translational_entropy(mass_da: float, T: float, P: float = P_STD) -> float:
     """Sackur-Tetrode ideal-gas translational molar entropy in J/(mol K)."""
+    _require_positive(mass=mass_da, T=T, pressure=P)
     m_kg = mass_da * AMU_KG
     q_tr = ((2.0 * math.pi * m_kg * K_B * T) / (H_PLANCK ** 2)) ** 1.5 * (K_B * T / P)
     return R_GAS * (math.log(q_tr) + 2.5)
@@ -241,7 +285,7 @@ def compute_h2_spin_isomer_thermochem(
     T_array: np.ndarray,
 ) -> Dict[str, Dict[str, np.ndarray]]:
     """
-    Compute exact quantum thermochemistry for H2 across 4 statistical models:
+    Compute exact quantum thermochemistry for H2 across 5 statistical models:
       1. para-H2 (I=0, even J, g_I=1)
       2. ortho-H2 (I=1, odd J, g_I=3)
       3. equilibrium-H2 (thermal ortho/para equilibrium, g_nuc_total=4)
@@ -255,22 +299,14 @@ def compute_h2_spin_isomer_thermochem(
 
     # Compute exact equilibrium ortho fraction x_ortho(T)
     T_arr = np.asarray(T_array, dtype=np.float64)
-    x_ortho = np.empty_like(T_arr)
-    eps_J = np.array([(e - E_00) * HARTREE_J for (_, _, e) in levels], dtype=np.float64)
-    Js = np.array([J for (_, J, _) in levels], dtype=np.int64)
-    even_m = (Js % 2) == 0
-    odd_m = ~even_m
-    for idx, T in enumerate(T_arr):
-        beta = 1.0 / (K_B * T)
-        z_p = float(np.sum((2 * Js[even_m] + 1) * np.exp(np.clip(-beta * eps_J[even_m], -700.0, 0.0))))
-        z_o = float(np.sum(3.0 * (2 * Js[odd_m] + 1) * np.exp(np.clip(-beta * eps_J[odd_m], -700.0, 0.0))))
-        x_ortho[idx] = z_o / (z_p + z_o)
+    log_Z_p, log_Z_o = para["log_Z"], ortho["log_Z"]
+    x_ortho = np.exp(log_Z_o - np.logaddexp(log_Z_p, log_Z_o))
 
     # Normal H2: frozen 1/4 para + 3/4 ortho mixture
     # Reference for U_normal(0) is 0.25*0 + 0.75*(E_{0,1}-E_{0,0})
     e01_kJ = min(e - E_00 for (v, J, e) in levels if J == 1) * HARTREE_TO_KJMOL
-    U_normal_abs = 0.25 * para["U_int_kJmol"] + 0.75 * ortho["U_int_kJmol"]
-    U_normal_rel = U_normal_abs - 0.75 * e01_kJ
+    U_normal_from_E00 = 0.25 * para["U_int_kJmol"] + 0.75 * ortho["U_int_kJmol"]
+    U_normal_from_normal_0K = U_normal_from_E00 - 0.75 * e01_kJ
     CV_normal = 0.25 * para["CV_int_JmolK"] + 0.75 * ortho["CV_int_JmolK"]
 
     # Total entropy of frozen 1/4 para + 3/4 ortho mixture including mixing entropy:
@@ -281,8 +317,10 @@ def compute_h2_spin_isomer_thermochem(
 
     normal = {
         "T": T_arr,
-        "U_int_kJmol": U_normal_rel,
-        "U_int_abs_kJmol": U_normal_abs,
+        "U_int_kJmol": U_normal_from_normal_0K,
+        "U_int_abs_kJmol": U_normal_from_E00,
+        "U_normal_from_E00_kJmol": U_normal_from_E00,
+        "U_normal_from_normal_0K_kJmol": U_normal_from_normal_0K,
         "CV_int_JmolK": CV_normal,
         "S_int_total_JmolK": S_normal_total,
         "S_int_practical_JmolK": S_normal_prac,
@@ -333,7 +371,8 @@ def compute_standard_298_properties(
         iso = compute_h2_spin_isomer_thermochem(levels, E_00_au, T_arr)
         # Report equilibrium and normal H2
         U_int_eq = float(iso["equilibrium"]["U_int_kJmol"][0])
-        U_int_norm = float(iso["normal"]["U_int_kJmol"][0])
+        U_normal_from_E00 = float(iso["normal"]["U_normal_from_E00_kJmol"][0])
+        U_normal_from_normal_0K = float(iso["normal"]["U_normal_from_normal_0K_kJmol"][0])
         CV_int_eq = float(iso["equilibrium"]["CV_int_JmolK"][0])
         CV_int_norm = float(iso["normal"]["CV_int_JmolK"][0])
         S_int_eq_prac = float(iso["equilibrium"]["S_int_practical_JmolK"][0])
@@ -343,10 +382,12 @@ def compute_standard_298_properties(
         # Dissociation reaction H2(g) -> 2 H(g):
         # Delta H(T) = D_0 + 2*(5/2 RT) - (5/2 RT + U_int(T)) = D_0 + 5/2 RT - U_int(T)
         dH_298_eq = D_0_au * HARTREE_TO_KJMOL + H_tr_kJ - U_int_eq
-        dH_298_norm = D_0_au * HARTREE_TO_KJMOL + H_tr_kJ - U_int_norm
-        # Note: normal H2 starts at 0.75*E_01 above J=0, so relative to J=0 ground state:
-        # Delta H_diss(normal->2H) = D_0 + 5/2 RT - U_int_abs_normal
-        dH_298_norm_abs = D_0_au * HARTREE_TO_KJMOL + H_tr_kJ - float(iso["normal"]["U_int_abs_kJmol"][0])
+        D0_from_E00 = D_0_au * HARTREE_TO_KJMOL
+        D0_from_normal_0K = D0_from_E00 - iso["normal"]["ortho_zero_offset_kJmol"]
+        dH_from_E00 = D0_from_E00 + H_tr_kJ - U_normal_from_E00
+        dH_from_normal_0K = D0_from_normal_0K + H_tr_kJ - U_normal_from_normal_0K
+        if not math.isclose(dH_from_E00, dH_from_normal_0K, rel_tol=0, abs_tol=1e-12):
+            raise AssertionError("Inconsistent normal-H2 reference energies")
 
         return {
             "molecule": molecule,
@@ -355,9 +396,13 @@ def compute_standard_298_properties(
             "D_0_kJmol": D_0_au * HARTREE_TO_KJMOL,
             "D_0_eV": D_0_au * HARTREE_TO_EV,
             "H_298_minus_H_0_eq_kJmol": H_tr_kJ + U_int_eq,
-            "H_298_minus_H_0_norm_kJmol": H_tr_kJ + U_int_norm,
+            "H_298_minus_H_0_norm_kJmol": H_tr_kJ + U_normal_from_normal_0K,
             "dH_diss_298_eq_kJmol": dH_298_eq,
-            "dH_diss_298_norm_kJmol": dH_298_norm_abs,
+            "dH_diss_298_norm_kJmol": dH_from_E00,
+            "D0_from_E00_kJmol": D0_from_E00,
+            "D0_from_normal_0K_kJmol": D0_from_normal_0K,
+            "U_normal_from_E00_kJmol": U_normal_from_E00,
+            "U_normal_from_normal_0K_kJmol": U_normal_from_normal_0K,
             "S_298_eq_JmolK": S_tr + S_int_eq_prac,
             "S_298_norm_JmolK": S_tr + S_int_norm_prac,
             "S_298_dist_JmolK": S_tr + S_int_dist,
