@@ -1,112 +1,85 @@
-# From Second Quantization and Identical-Particle Statistics to Molecular Thermochemistry
+# First-Principles Error Decomposition from Electronic Correlation to Multi-Spin Diatomic Thermochemistry
 
-First-principles pure-Python computational codebase, OriginPro 2025b data figures, PowerPoint workflow flowchart, and automated verification suite accompanying the *Advanced Quantum Mechanics* research paper:
+A self-contained, fully auditable *ab initio* electronic-structure, anharmonic nuclear dynamics, and molecular statistical thermodynamics framework written in Python (NumPy/SciPy + optional Numba JIT acceleration) under **CODATA 2022** physical constants.
 
-> **From Second Quantization and Identical-Particle Statistics to Molecular Thermochemistry: Electron Correlation, Anharmonic Zero-Point Energy, and Nuclear Spin Isomerism in $\mathrm{H_2}$ and $\mathrm{LiH}$**
+Across **319 nuclear geometries** spanning four chemically distinct diatomic molecules—**H₂** (strong covalent, fermion *I* = 1/2), **BeH⁺** (polar cationic), **LiH** (polar covalent with appreciable core–valence coupling), and **⁷Li₂** (weak, strongly correlated metallic covalent bond, fermion *I* = 3/2)—this repository quantifies error propagation across five coupled physical layers:
 
-## Overview
+1. **Electronic Correlation & 1-RDM Orbital Entanglement**: Analytic spherical-harmonic (`5d`, `7f`) McMurchie–Davidson integrals (*l* ≤ 3), Pulay-DIIS RHF/UHF (with Coulson–Fischer broken-symmetry stability search), *O*(*M*⁴) MP2, exact dense/matrix-free Davidson FCI, and spin-summed 1-RDM natural orbital occupation numbers (NOONs) + von Neumann orbital entanglement entropy *S*_vN(*R*).
+2. **Basis-Set Completeness, Helgaker CBS(T,Q) & Counterpoise BSSE**: STO-3G → 6-31G → cc-pVDZ → cc-pVTZ → cc-pVQZ (H₂) convergence, two-point Helgaker *X*⁻³ CBS extrapolation, and ghost-atom (`Bq_*`) Boys–Bernardi counterpoise BSSE across all correlated basis sets.
+3. **Core–Valence (CV) Correlation Audit on `cc-pCVDZ`**: Direct 4-electron all-electron (AE-FCI) vs. frozen-core (FC-FCI) matrix-free Davidson comparisons (*N*_det = 64,009) on LiH and BeH⁺, cleanly isolating core–valence bond contraction (Δ*R*_e = −0.0036 Å in LiH) from valence basis truncation.
+4. **Adaptive Anharmonic Nuclear Sinc-DVR & 7-Species Multi-Spin Statistics**: Colbert–Miller radial sinc-DVR with monotone PCHIP long-range tails, adaptive *J*_max ≤ 123, and automatic outer-box expansion (`tail prob. < 10⁻⁵`) across seven isotopologues (**H₂**, **HD**, **D₂**, **⁷Li¹H**, **⁷Li²H**, **⁹Be¹H⁺**, **⁷Li₂**), spanning *I* = 1/2 fermions, *I* = 1 bosons, *I* = 3/2 fermions, and distinguishable nuclei.
+5. **Three-Tier RRHO Audits & 1-Bar Thermal Dissociation Boundaries**: Direct comparison of Classical RRHO, Quantum RRHO, and exact anharmonic DVR (*S*°₂₉₈ and *C*_{V,int} at 298.15, 1000, and 2000 K), plus 1-bar equilibrium thermal dissociation fractions α(*T*) from 600 to 2500 K.
 
-This project implements a transparent, end-to-end *ab initio* quantum mechanics $\to$ molecular thermochemistry pipeline across **223 geometries** of $\mathrm{H_2}$ and $\mathrm{LiH}$:
+---
 
-1. **Analytical Gaussian Molecular Integrals (`src/integrals.py`)**: Exact McMurchie–Davidson Hermite Gaussian engine ($S$, $T$, $V$, and 4-index ERIs) for contracted Cartesian and spherical GTOs loaded from official Basis Set Exchange JSON files (`data/basis_sets.json`: STO-3G, 6-31G, 6-31G**, cc-pVDZ, cc-pVTZ).
-2. **Second-Quantized Electronic Structure (`src/electronic_structure.py`)**:
-   - Restricted Hartree–Fock (`AE-RHF`) with Pulay DIIS, adaptive damping, and level shifting
-   - Unrestricted Hartree–Fock (`AE-UHF`) with HOMO–LUMO mixing, antiferromagnetic Superposition of Atomic Densities (SAD) initialization, exact $\langle\hat{S}^2\rangle$, and exact Coulson–Fischer triplet-instability root finding ($R_{\mathrm{CF}} = 2.1797\ a_0$ in $\mathrm{H_2}$/STO-3G)
-   - Restricted MP2 perturbation theory
-   - Exact Fock-space Full Configuration Interaction (`AE-FCI` and frozen-core `FC-FCI`) using the Knowles–Handy spin-free excitation formalism $\hat{H} = E_{\mathrm{core}} + \sum_{pq}\tilde{h}_{pq}\hat{E}_{pq} + \frac{1}{2}\sum_{pqrs}g_{pqrs}\hat{E}_{pq}\hat{E}_{rs}$, plus exact 1-RDM kinetic/potential expectations for Virial theorem checks
-3. **Nuclear Dynamics & Identical-Particle Statistical Thermochemistry (`src/nuclear_thermochem.py`)**:
-   - Well-region cubic spline stitched with monotone long-range PCHIP tail interpolation
-   - Adaptive-$J$ Colbert–Miller sinc-DVR radial Schrödinger solver ($J_{\max} = 31$ for $\mathrm{H_2}$/cc-pVTZ, $J_{\max} = 57\text{–}58$ for $\mathrm{LiH}$) with boundary tail-probability auditing ($\le 7.3\times 10^{-7}$)
-   - Direct-sum quantum partition functions incorporating proton Fermi–Dirac spin symmetry (para-$\mathrm{H_2}$, ortho-$\mathrm{H_2}$, equilibrium-$\mathrm{H_2}$, frozen 3:1 normal-$\mathrm{H_2}$, distinguishable-nuclei control) contrasted with heteronuclear $\mathrm{LiH}$ ($\sigma = 1$), plus a 3-tier matched-temperature comparison (Classical RRHO vs. Quantum-Rotor Pauli RRHO vs. Anharmonic DVR)
-4. **Automated Verification Suite (`src/run_all.py`, `src/test_verify.py`, `src/inspect_results.py`)**:
-   - **13 unit tests** + **9 end-to-end physics checks**: Szabo–Ostlund $\mathrm{H_2}$/STO-3G benchmark, exact analytical $R\to\infty$ RHF error $\frac{1}{2}(J_{11}-J_{12})$ and FCI size consistency, 223/223 SCF convergence ($<10^{-10}$) and nested variational bounds, Coulson–Fischer stability root, Slater molecular Virial theorem with direct central finite-difference checks, fixed-$R$ core-correlation diagnostic on $\mathrm{LiH}$/6-31G, adaptive-$J$ DVR & tail convergence, low-$T$ Third Law & frozen normal-$\mathrm{H_2}$ residual entropy ($\frac{3}{4}R\ln 3$), and high-$T$ equipartition ($x_{\mathrm{ortho}}\to 3/4$) & classical symmetry number $\sigma = 2$ ($\Delta S \to R\ln 2$)
-5. **Publication Visualization (`src/generate_origin_figures.py`, `src/build_flowchart_pptx.py`)**:
-   - Data figures rendered natively in **OriginPro 2025b** (1.5 pt 4-sided closed box frame, 1.0 pt data curves, top-right legends) with editable `.opju` project files (`figures_origin/`)
-   - Low-text visual workflow flowchart built natively in **PowerPoint** (`figures_ppt/*.pptx`) embedding programmatic mini data plots from `results/all_results.json`
+## Headline Quantitative Results
 
-## Repository Structure
+| System | Highest Level | *R*_e (Å) | ω_e (cm⁻¹) | *D*_e (kJ mol⁻¹) | *D*₀ (kJ mol⁻¹) | *S*°₂₉₈ (J mol⁻¹ K⁻¹) | *C*_p°(298 K) | *S*_vN(*R*_e) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **H₂** | AE-FCI / cc-pVQZ | 0.7419 | 4401.2 | 456.59 | 430.52 | 130.69 | 28.84 | 0.2035 |
+| **H₂** | Helgaker CBS(T,Q) | — | — | 458.43 | **432.36** (+0.29 vs. exp.) | — | — | — |
+| **BeH⁺** | FC-FCI / cc-pVTZ | 1.3185 | 2190.6 | 300.21 | 287.21 | 170.74 | 29.20 | 0.2863 |
+| **LiH** | FC-FCI / cc-pVTZ | 1.6084 | 1391.3 | 235.98 | 227.71 | 171.18 | 29.75 | 0.3039 |
+| **⁷Li₂** | FC-FCI / cc-pVTZ | 2.7007 | 344.8 | 99.44 | **97.39** (−2.40 vs. exp.) | 197.56 | 36.18 | **0.7528** |
+
+- **Integral Verification**: 19 element/basis normalization checks ≤ 6.7 × 10⁻¹⁶; 4-center `(ffff)` vs. Gauss quadrature ≤ 7.4 × 10⁻¹⁶; 3D rotational invariance 8.9 × 10⁻¹⁶ *E*_h (H₂/cc-pVQZ) and 7.5 × 10⁻¹⁴ *E*_h (LiH/cc-pVTZ).
+- **10/10 Automated Physics Checks PASS** & **13/13 Unit Tests PASS** (~86 s end-to-end runtime on a multi-core workstation).
+
+---
+
+## Repository Layout
 
 ```text
 AQM_Thermochemistry/
-├── README.md
-├── requirements.txt
 ├── data/
-│   └── basis_sets.json                     # Official Basis Set Exchange parameters (H, Li)
+│   └── basis_sets.json                     # Basis Set Exchange definitions (STO-3G, 6-31G, cc-pV{D,T,Q}Z, cc-pCVDZ)
 ├── src/
-│   ├── integrals.py                        # McMurchie–Davidson GTO integral engine
-│   ├── electronic_structure.py             # AE-RHF, AE-UHF, MP2, AE-FCI/FC-FCI & stability solvers
-│   ├── nuclear_thermochem.py               # Adaptive-J Colbert–Miller DVR & spin-isomer thermochemistry
-│   ├── run_all.py                          # Master 223-geometry driver & 9-check verification suite
-│   ├── inspect_results.py                  # Tabular summary & verification report printer
-│   ├── test_verify.py                      # 13-test unittest verification suite
-│   ├── generate_origin_figures.py          # OriginPro 2025b COM/LabTalk figure & .opju generator
-│   ├── build_flowchart_pptx.py             # PowerPoint (.pptx) visual workflow flowchart builder
-│   └── build_manuscripts.py                # Automated EN/ZH Word (.docx) manuscript & citation checker
-├── figures/
-│   ├── fig0_workflow_flowchart.png         # PowerPoint low-text visual workflow flowchart (EN)
-│   ├── fig1_pes_correlation.png            # OriginPro 2025b: H2 & LiH PES (RHF/UHF/MP2/FCI)
-│   ├── fig2_spin_isomer_cv.png             # OriginPro 2025b: Ortho/para-H2 Cv & symmetry entropy
-│   ├── fig3_thermochem_decomposition.png   # OriginPro 2025b: D0 basis & correlation convergence
-│   └── fig4_verification_checks.png        # OriginPro 2025b: Virial residual & R -> inf analytic check
-├── figures_origin/
-│   ├── AQM_Figures_Origin2025b_EN.opju     # Editable OriginPro 2025b project (English)
-│   └── AQM_Figures_Origin2025b_ZH.opju     # Editable OriginPro 2025b project (Chinese)
-├── figures_ppt/
-│   ├── AQM_Flowchart_EN.pptx               # Editable PowerPoint visual flowchart (English)
-│   └── AQM_Flowchart_ZH.pptx               # Editable PowerPoint visual flowchart (Chinese)
-└── results/
-    └── thermochemistry_summary.csv         # Complete 24-row spectroscopic & thermochemical summary table
+│   ├── integrals.py                        # Analytical l<=3 spherical (5d, 7f) & Cartesian McMurchie-Davidson integrals + ghost Bq
+│   ├── verify_integrals.py                 # Normalization, (ffff) quadrature, 3D rotational invariance & timing audit
+│   ├── quantum_extensions.py               # BLAS-3 matrix-free Davidson FCI, 1-RDM NOONs/S_vN, multi-spin stats, 1-bar alpha(T)
+│   ├── electronic_structure.py             # Pulay-DIIS RHF/UHF, O(M^4) MP2, dense & Davidson FCI, Coulson-Fischer solver
+│   ├── nuclear_thermochem.py               # Colbert-Miller sinc-DVR, monotone PCHIP tails, CODATA 2022 thermochemistry
+│   ├── run_all.py                          # Full 319-geometry production pipeline & 10 automated verification checks
+│   ├── test_verify.py                      # 13 fast unit tests (7f rotation, ghost CP-BSSE, 3e/4e Davidson, Morse DVR, spin limits)
+│   ├── inspect_results.py                  # Formatted numerical audit summary printer
+│   ├── generate_origin_figures.py          # OriginPro 2025b COM automation for 5 dual-panel figures (EN/ZH + .opju)
+│   ├── build_flowchart_pptx.py             # Native PowerPoint (.pptx) research workflow builder with real mini plots
+│   └── build_manuscripts.py                # Programmatic EN/ZH ACS Omega manuscript generator with integrity guards
+├── results/
+│   └── thermochemistry_summary.csv         # Complete 42-row spectroscopic & thermochemical benchmark table
+├── figures/                                # Publication figures (300 DPI PNG, OriginPro 2025b + PowerPoint workflow)
+├── figures_origin/                         # Native OriginPro 2025b project files (.opju)
+├── figures_ppt/                            # Native PowerPoint vector workflow files (.pptx)
+└── requirements.txt
 ```
+
+---
 
 ## Quick Reproduction
 
 ```bash
 pip install -r requirements.txt
 
-# 1. Run 13 automated unit tests (~4 s)
+# 1. Verify integral kernel (normalization, 4-center ffff quadrature, 3D rotation invariance)
+python src/verify_integrals.py
+
+# 2. Run 13 fast unit tests (~2.4 s)
 python src/test_verify.py
 
-# 2. Run all 223 geometries, adaptive-J DVR, thermochemistry, and 9 physics checks (~17 s on 8 cores)
+# 3. Run full 319-geometry calculation & all 10 verification checks (~86 s)
 python src/run_all.py
 
-# 3. Print full verification & thermochemistry summary tables
+# 4. Print full numerical verification digest
 python src/inspect_results.py
 
-# 4. Regenerate OriginPro 2025b data figures (.opju + PNGs) and PowerPoint flowcharts (.pptx + PNGs)
-#    (requires OriginPro 2025b and Microsoft PowerPoint on Windows)
+# 5. (Windows + OriginPro 2025b + PowerPoint) Regenerate publication figures & workflow slides
 python src/generate_origin_figures.py
 python src/build_flowchart_pptx.py
-
-# 5. Rebuild English and Chinese Word manuscripts and verify sequential citations [1]-[29]
-python src/build_manuscripts.py
 ```
 
-## Key Benchmark Agreement ($\mathrm{H_2}$ cc-pVTZ AE-FCI+DVR vs. NIST/JANAF)
+---
 
-| Property | Computed ($\mathrm{H_2}$ cc-pVTZ AE-FCI+DVR) | NIST / JANAF Exp. |
-| :--- | :---: | :---: |
-| $R_e$ ($\text{\AA}$) | 0.7426 | 0.7414 |
-| $\omega_e$ ($\text{cm}^{-1}$) | 4412.9 | 4401.2 |
-| $\nu_{01}$ ($\text{cm}^{-1}$) | 4166.5 | 4161.2 |
-| $\mathrm{ZPE}$ ($\text{kJ mol}^{-1}$) | 26.11 | 26.06 |
-| $D_0$ ($\text{kJ mol}^{-1}$) | 427.36 | 432.07 |
-| $\Delta H^\circ_{\mathrm{diss}}(298.15\text{ K})$ ($\text{kJ mol}^{-1}$) | 431.29 | 436.00 (JANAF cycle) |
-| $S^\circ_{298}$ ($\text{J mol}^{-1}\text{ K}^{-1}$) | 130.71 | 130.68 |
-| $C_p^\circ(298.15\text{ K})$ ($\text{J mol}^{-1}\text{ K}^{-1}$) | 28.84 | 28.84 |
+## Dependencies
 
-## Figures Preview
-
-### Pipeline Flowchart (Built in PowerPoint)
-![Workflow Flowchart](figures/fig0_workflow_flowchart.png)
-
-### Data Figures (Plotted in OriginPro 2025b)
-
-| PES & Electron Correlation | Spin-Isomer Heat Capacity & Entropy |
-| :---: | :---: |
-| ![Fig 1](figures/fig1_pes_correlation.png) | ![Fig 2](figures/fig2_spin_isomer_cv.png) |
-| **Thermochemical Convergence** | **Physical-Principle Verification** |
-| ![Fig 3](figures/fig3_thermochem_decomposition.png) | ![Fig 4](figures/fig4_verification_checks.png) |
-
-## License
-
-Released under the repository license in `THTSUMMY/Research`.
+- Python ≥ 3.10, `numpy`, `scipy`, `matplotlib`, `numba`, `threadpoolctl`
+- Optional for figure/manuscript regeneration on Windows: `python-docx`, `python-pptx`, `Pillow`, OriginPro 2025b, Microsoft Office (PowerPoint & Word COM)

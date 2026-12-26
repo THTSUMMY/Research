@@ -3,7 +3,7 @@ First-principles Gaussian-type orbital (GTO) integral engine using the
 McMurchie-Davidson Hermite Gaussian formalism.
 
 Computes exact overlap S, kinetic T, nuclear attraction V, and two-electron
-repulsion integrals (ERI) for arbitrary s, p, d Cartesian/spherical contracted
+repulsion integrals (ERI) for s, p, d, f Cartesian/spherical contracted
 GTOs loaded directly from official Basis Set Exchange JSON files.
 """
 
@@ -13,10 +13,30 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, Sequence, Tuple
 
 import numpy as np
-from scipy.special import gammainc, gammaln, hyp1f1
+
+try:
+    from numba import njit, prange
+except ImportError:
+    def njit(**kwargs):
+        return lambda func: func
+
+    prange = range
+
+
+# CODATA 2022 (SI defining constants are exact). Input coordinates are in bohr.
+BOHR_TO_ANG = 0.529177210544
+ANG_TO_BOHR = 1.0 / BOHR_TO_ANG
+BOHR_M = 5.29177210544e-11
+HARTREE_J = 4.3597447222060e-18
+HARTREE_TO_EV = HARTREE_J / 1.602176634e-19
+HARTREE_TO_KJMOL = HARTREE_J * 6.02214076e23 / 1000.0
+HARTREE_TO_KCALMOL = HARTREE_TO_KJMOL / 4.184
+HARTREE_TO_CM1 = HARTREE_J / (6.62607015e-34 * 299792458.0 * 100.0)
+BASIS_JSON = Path(__file__).resolve().parents[1] / "data" / "basis_sets.json"
+ATOMIC_NUMBERS = {"H": 1, "Li": 3, "Be": 4}
 
 
 def double_factorial(n: int) -> int:
@@ -38,6 +58,8 @@ def primitive_norm(alpha: float, lx: int, ly: int, lz: int) -> float:
 
 def boys_function(n: int, T: np.ndarray) -> np.ndarray:
     """Exact Boys function F_n(T) for arbitrary non-negative array T."""
+    from scipy.special import gammainc, gammaln, hyp1f1
+
     T = np.asarray(T, dtype=np.float64)
     if not isinstance(n, (int, np.integer)) or n < 0 or not np.all(np.isfinite(T) & (T >= 0)):
         raise ValueError("Boys order and argument must be nonnegative and finite")
@@ -109,7 +131,7 @@ def hermite_R_table(L_max: int, p: np.ndarray, PC: np.ndarray) -> Dict[Tuple[int
     T = p * r2
 
     # R_cur holds R^n for decreasing n from L_max down to 0
-    # Cartesian d-shell quartets require total orders through eight.
+    # Four f shells require total orders through twelve.
     R_next: Dict[Tuple[int, int, int], np.ndarray] = {}
     for n in range(L_max, -1, -1):
         R_cur: Dict[Tuple[int, int, int], np.ndarray] = {}
@@ -146,11 +168,13 @@ class CGTO:
     atom_idx: int = 0
 
 
-# Cartesian angular momentum ordering for l = 0, 1, 2
+# Cartesian angular momentum ordering for l = 0, 1, 2, 3
 CART_ORDER = {
     0: [(0, 0, 0)],
     1: [(1, 0, 0), (0, 1, 0), (0, 0, 1)],
     2: [(2, 0, 0), (1, 1, 0), (1, 0, 1), (0, 2, 0), (0, 1, 1), (0, 0, 2)],
+    3: [(3, 0, 0), (2, 1, 0), (2, 0, 1), (1, 2, 0), (1, 1, 1),
+        (1, 0, 2), (0, 3, 0), (0, 2, 1), (0, 1, 2), (0, 0, 3)],
 }
 
 # Exact transformation matrix from 6 normalized Cartesian d functions
@@ -172,309 +196,491 @@ def _normalize_cgto(ang: Tuple[int, int, int], exps: np.ndarray, raw_coeffs: np.
     lx, ly, lz = ang
     pnorms = np.array([primitive_norm(a, lx, ly, lz) for a in exps], dtype=np.float64)
     c = raw_coeffs * pnorms
-    # Self overlap of contracted function centered at origin
-    aa = exps[:, None]
-    bb = exps[None, :]
-    p = aa + bb
-    Ex = hermite_E_table(lx, lx, aa, bb, 0.0)[lx, lx, 0]
-    Ey = hermite_E_table(ly, ly, aa, bb, 0.0)[ly, ly, 0]
-    Ez = hermite_E_table(lz, lz, aa, bb, 0.0)[lz, lz, 0]
-    s_mat = (math.pi / p) ** 1.5 * Ex * Ey * Ez
-    norm_sq = float(c @ s_mat @ c)
+    # Overlap of normalized primitives at the same center depends only on L.
+    a, b = exps[:, None], exps[None, :]
+    overlap = (2 * np.sqrt(a*b) / (a+b)) ** (sum(ang) + 1.5)
+    norm_sq = float(raw_coeffs @ overlap @ raw_coeffs)
     if not math.isfinite(norm_sq) or norm_sq <= 0:
         raise ValueError("Invalid contraction norm")
     return c / math.sqrt(norm_sq)
 
 
-def build_basis(
-    atoms: Sequence[Tuple[int, Sequence[float]]],
-    basis_name: str,
-    basis_json_path: str | Path,
-) -> Tuple[List[CGTO], np.ndarray, np.ndarray]:
-    """
-    Build Cartesian CGTO list and Cartesian-to-basis transformation matrix C_sph
-    (shape: n_cart x n_basis) handling spherical d-shells when specified by BSE.
-    """
+# Real solid harmonics in the Schlegel-Frisch convention, rows m=0,+1,-1,...
+# (p is x,y,z). The polynomials below use the common normalization N(3,0,0).
+# Each column must therefore be multiplied by N(3,0,0)/N(lx,ly,lz).
+_f_polynomials = np.array([
+    [0, 0, -1.5, 0, 0, 0, 0, -1.5, 0, 1],    # z(5z^2 - 3r^2)/2
+    [-1, 0, 0, -1, 0, 4, 0, 0, 0, 0],
+    [0, -1, 0, 0, 0, 0, -1, 0, 4, 0],
+    [0, 0, 1, 0, 0, 0, 0, -1, 0, 0],
+    [0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+    [1, 0, 0, -3, 0, 0, 0, 0, 0, 0],
+    [0, 3, 0, 0, 0, 0, -1, 0, 0, 0],
+])
+_f_factors = np.sqrt([1, 3/8, 3/8, 15/4, 15, 5/8, 5/8])
+_f_ratios = np.sqrt([math.prod(double_factorial(2*i-1) for i in xyz) / 15
+                     for xyz in CART_ORDER[3]])
+CART_TO_SPH_F = _f_factors[:, None] * _f_polynomials * _f_ratios
+CART_TO_SPH = {0: np.eye(1), 1: np.eye(3), 2: CART_TO_SPH_D, 3: CART_TO_SPH_F}
+
+
+def _parse_atoms(atoms):
+    """Keep the basis element independent of the effective point charge."""
+    elements, centers, charges = [], [], []
+    for atom in atoms:
+        if len(atom) not in (2, 3):
+            raise ValueError("Expected (element, coordinates[, z_eff])")
+        symbol, coords = atom[:2]
+        ghost = False
+        if isinstance(symbol, str):
+            ghost = symbol.lower().startswith("bq_")
+            name = symbol[3:] if ghost else symbol
+            symbol = ATOMIC_NUMBERS.get(name.capitalize(), name)
+            if isinstance(symbol, str) and symbol.isdecimal():
+                symbol = int(symbol)
+        if not isinstance(symbol, (int, np.integer)) or symbol <= 0:
+            raise ValueError(f"Invalid element {atom[0]!r}")
+        z = float(atom[2]) if len(atom) == 3 else (0 if ghost else int(symbol))
+        center = np.asarray(coords, dtype=np.float64)
+        if center.shape != (3,) or not np.isfinite(center).all():
+            raise ValueError("Coordinates must be three finite values in bohr")
+        if not math.isfinite(z) or z < 0 or (ghost and z != 0):
+            raise ValueError("Invalid nuclear charge for this center")
+        elements.append(int(symbol))
+        centers.append(center)
+        charges.append(z)
+    if not elements:
+        raise ValueError("Expected at least one atom")
+    return tuple(elements), np.array(centers), tuple(charges)
+
+
+class Basis(tuple):
+    """Legacy (cgtos, C, atom_idx) tuple with additional basis metadata."""
+
+    def __new__(cls, cgtos, transform, atom_idx, spherical):
+        obj = super().__new__(cls, (cgtos, transform, atom_idx))
+        obj.is_spherical = bool(spherical)
+        obj.harmonic_convention = ("spherical (5d, 7f)" if spherical
+                                   else "cartesian (6d)")
+        return obj
+
+    def __getnewargs__(self):
+        return (*self, self.is_spherical)
+
+    @property
+    def metadata(self):
+        return {"is_spherical": self.is_spherical, "harmonic_convention": self.harmonic_convention}
+
+
+def build_basis(atoms, basis_name: str, basis_json_path: str | Path = BASIS_JSON,
+                *, spherical: bool | None = None) -> Basis:
+    """Build normalized Cartesian AOs and the n_cart by n_basis transformation."""
+    elements, centers, _ = _parse_atoms(atoms)
+    return _build_basis(elements, centers, basis_name, basis_json_path, spherical)
+
+
+def _build_basis(elements, centers, basis_name, basis_json_path, spherical):
     with open(basis_json_path, "r", encoding="utf-8") as f:
-        all_bases = json.load(f)
-    bdata = all_bases[basis_name.lower()]
-
-    cgtos: List[CGTO] = []
-    trafo_blocks: List[np.ndarray] = []
-    basis_atom_idx: List[int] = []
-
-    for a_idx, (Z, pos) in enumerate(atoms):
-        center = np.asarray(pos, dtype=np.float64)
-        shells = bdata["elements"][str(Z)]["electron_shells"]
-        for sh in shells:
-            exps = np.array([float(x) for x in sh["exponents"]], dtype=np.float64)
-            ams = sh["angular_momentum"]
-            coeffs_list = sh["coefficients"]
-            func_type = sh.get("function_type", "gto")
-
+        bdata = json.load(f)[basis_name.lower()]
+    if spherical is None:
+        name = basis_name.lower()
+        if name.startswith("cc-"):
+            spherical = True
+        elif name in ("sto-3g", "6-31g", "6-31g**"):
+            spherical = False
+        else:
+            spherical = bdata.get("spherical", "gto_spherical" in bdata.get("function_types", ()))
+            if "spherical" not in bdata and "function_types" not in bdata:
+                spherical = any(sh.get("function_type") == "gto_spherical"
+                                for z in elements for sh in
+                                bdata["elements"][str(z)]["electron_shells"])
+    cgtos, blocks, atom_idx = [], [], []
+    for a_idx, (z, center) in enumerate(zip(elements, centers)):
+        if str(z) not in bdata["elements"]:
+            raise ValueError(f"No {basis_name} basis for atomic number {z}")
+        for sh in bdata["elements"][str(z)]["electron_shells"]:
+            exps = np.asarray(sh["exponents"], dtype=float)
+            ams, coeffs = sh["angular_momentum"], sh["coefficients"]
             for l in ams:
                 if l not in CART_ORDER:
                     raise NotImplementedError(f"Unsupported angular momentum l={l}")
-            if not exps.size or not np.all(np.isfinite(exps) & (exps > 0)):
+            if exps.ndim != 1 or not exps.size or not np.all(np.isfinite(exps) & (exps > 0)):
                 raise ValueError("Shell exponents must be finite and positive")
-            if not ams or not coeffs_list or (len(ams) > 1 and len(ams) != len(coeffs_list)):
+            if not ams or not coeffs or (len(ams) > 1 and len(ams) != len(coeffs)):
                 raise ValueError("Invalid angular momentum / contraction count")
             # General contractions share one l. SP shells have one vector per l.
-            orders = ams * len(coeffs_list) if len(ams) == 1 else ams
-            for l, raw in zip(orders, coeffs_list):
+            orders = ams * len(coeffs) if len(ams) == 1 else ams
+            for l, raw in zip(orders, coeffs):
                 rc = np.asarray(raw, dtype=float)
                 if rc.shape != exps.shape or not np.isfinite(rc).all() or not rc.any():
                     raise ValueError("Invalid coefficients or exponent/coefficient length mismatch")
                 mask = rc != 0
+                alpha, weights = exps[mask], rc[mask]
                 for ang in CART_ORDER[l]:
-                    coeff = _normalize_cgto(ang, exps[mask], rc[mask])
-                    cgtos.append(CGTO(center, ang, exps[mask], coeff, a_idx))
-                block = CART_TO_SPH_D.T if l == 2 and func_type == "gto_spherical" else np.eye(len(CART_ORDER[l]))
-                trafo_blocks.append(block)
-                basis_atom_idx.extend([a_idx] * block.shape[1])
+                    coeff = _normalize_cgto(ang, alpha, weights)
+                    cgtos.append(CGTO(center, ang, alpha, coeff, a_idx))
+                block = CART_TO_SPH[l].T if spherical else np.eye(len(CART_ORDER[l]))
+                blocks.append(block)
+                atom_idx.extend([a_idx] * block.shape[1])
 
-    # Assemble block-diagonal transformation matrix (n_cart x n_basis)
-    n_cart = sum(b.shape[0] for b in trafo_blocks)
-    n_bas = sum(b.shape[1] for b in trafo_blocks)
-    C_sph = np.zeros((n_cart, n_bas), dtype=np.float64)
-    r0 = c0 = 0
-    for b in trafo_blocks:
-        r1, c1 = r0 + b.shape[0], c0 + b.shape[1]
-        C_sph[r0:r1, c0:c1] = b
-        r0, c0 = r1, c1
-
-    return cgtos, C_sph, np.array(basis_atom_idx, dtype=np.intp)
+    transform = np.zeros((len(cgtos), len(atom_idx)))
+    i = j = 0
+    for block in blocks:
+        m, n = block.shape
+        transform[i:i+m, j:j+n] = block
+        i += m
+        j += n
+    return Basis(cgtos, transform, np.asarray(atom_idx, dtype=np.intp), spherical)
 
 
-def compute_1e_integrals(
-    cgtos: Sequence[CGTO],
-    atoms: Sequence[Tuple[int, Sequence[float]]],
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute exact Cartesian 1-electron integrals S, T, V."""
-    n = len(cgtos)
-    S = np.zeros((n, n), dtype=np.float64)
-    T = np.zeros((n, n), dtype=np.float64)
-    V = np.zeros((n, n), dtype=np.float64)
-
-    for i in range(n):
-        gi = cgtos[i]
-        ix, iy, iz = gi.ang
-        for j in range(i, n):
-            gj = cgtos[j]
-            jx, jy, jz = gj.ang
-
-            aa = gi.exps[:, None]
-            bb = gj.exps[None, :]
-            cc = gi.coeffs[:, None] * gj.coeffs[None, :]
-            p = aa + bb
-            P = (aa[..., None] * gi.center + bb[..., None] * gj.center) / p[..., None]
-            AB = gi.center - gj.center
-
-            # Need up to j+2 for kinetic energy
-            Ex = hermite_E_table(ix, jx + 2, aa, bb, AB[0])
-            Ey = hermite_E_table(iy, jy + 2, aa, bb, AB[1])
-            Ez = hermite_E_table(iz, jz + 2, aa, bb, AB[2])
-
-            pref = (math.pi / p) ** 1.5
-            sx = Ex[ix, jx, 0]
-            sy = Ey[iy, jy, 0]
-            sz = Ez[iz, jz, 0]
-            s_val = float(np.sum(cc * pref * sx * sy * sz))
-
-            # Kinetic energy
-            dx = 4.0 * bb * bb * Ex[ix, jx + 2, 0] - 2.0 * bb * (2 * jx + 1) * Ex[ix, jx, 0]
-            if jx >= 2:
-                dx = dx + jx * (jx - 1) * Ex[ix, jx - 2, 0]
-            dy = 4.0 * bb * bb * Ey[iy, jy + 2, 0] - 2.0 * bb * (2 * jy + 1) * Ey[iy, jy, 0]
-            if jy >= 2:
-                dy = dy + jy * (jy - 1) * Ey[iy, jy - 2, 0]
-            dz = 4.0 * bb * bb * Ez[iz, jz + 2, 0] - 2.0 * bb * (2 * jz + 1) * Ez[iz, jz, 0]
-            if jz >= 2:
-                dz = dz + jz * (jz - 1) * Ez[iz, jz - 2, 0]
-
-            t_val = -0.5 * float(np.sum(cc * pref * (dx * sy * sz + sx * dy * sz + sx * sy * dz)))
-
-            # Nuclear attraction
-            L_ab = ix + jx + iy + jy + iz + jz
-            v_val = 0.0
-            for Z, pos in atoms:
-                C = np.asarray(pos, dtype=np.float64)
-                R_tab = hermite_R_table(L_ab, p, P - C)
-                v_acc = np.zeros_like(p)
-                for t in range(ix + jx + 1):
-                    et = Ex[ix, jx, t]
-                    for u in range(iy + jy + 1):
-                        etu = et * Ey[iy, jy, u]
-                        for v in range(iz + jz + 1):
-                            v_acc += etu * Ez[iz, jz, v] * R_tab[(t, u, v)]
-                v_val += -Z * float(np.sum(cc * (2.0 * math.pi / p) * v_acc))
-
-            S[i, j] = S[j, i] = s_val
-            T[i, j] = T[j, i] = t_val
-            V[i, j] = V[j, i] = v_val
-
-    return S, T, V
+# Compact Hermite indices, in increasing total degree. The first N[L] indices
+# span all derivatives through L. A pair needs degree 6 and a quartet degree 12.
+_N = np.array([math.comb(l+3, 3) for l in range(13)])
+_XYZ = [(x, y, l-x-y) for l in range(13) for x in range(l+1) for y in range(l-x+1)]
+_INDEX = np.zeros((13, 13, 13), dtype=np.int64)
+for _i, _xyz in enumerate(_XYZ):
+    _INDEX[_xyz] = _i
+_PAIR_XYZ = np.asarray(_XYZ[:_N[6]])
+_SUM = _INDEX[tuple(np.moveaxis(_PAIR_XYZ[:, None] + _PAIR_XYZ[None, :], -1, 0))]
+_SIGN = (-1.0) ** _PAIR_XYZ.sum(axis=1)
 
 
-def compute_eri(cgtos: Sequence[CGTO], eri_tol: float = 1e-13) -> np.ndarray:
-    """
-    Compute exact 4-index Cartesian ERI tensor (ij|kl) using McMurchie-Davidson
-    with 8-fold permutational symmetry and pair precomputation.
-    """
-    if not np.isfinite(eri_tol) or eri_tol < 0 or not cgtos:
-        raise ValueError("Expected nonempty basis and finite, nonnegative ERI tolerance")
-    n = len(cgtos)
-    eri = np.zeros((n, n, n, n), dtype=np.float64)
-
-    # Precompute pair data for all unique pairs (i <= j)
-    pairs = []
-    for i in range(n):
-        gi = cgtos[i]
-        ix, iy, iz = gi.ang
-        for j in range(i, n):
-            gj = cgtos[j]
-            jx, jy, jz = gj.ang
-
-            aa = gi.exps[:, None]
-            bb = gj.exps[None, :]
-            cc = (gi.coeffs[:, None] * gj.coeffs[None, :]).ravel()
-            p = (aa + bb).ravel()
-            P = ((aa[..., None] * gi.center + bb[..., None] * gj.center) / (aa + bb)[..., None]).reshape(-1, 3)
-            AB = gi.center - gj.center
-
-            Ex = hermite_E_table(ix, jx, aa, bb, AB[0])[ix, jx]  # shape (tx+1, na, nb)
-            Ey = hermite_E_table(iy, jy, aa, bb, AB[1])[iy, jy]
-            Ez = hermite_E_table(iz, jz, aa, bb, AB[2])[iz, jz]
-
-            # Build nonzero (t, u, v) Hermite coefficient list with contraction weights included
-            tuv_list = []
-            for t in range(ix + jx + 1):
-                et = Ex[t].ravel()
-                for u in range(iy + jy + 1):
-                    etu = et * Ey[u].ravel()
-                    for v in range(iz + jz + 1):
-                        coeff = cc * etu * Ez[v].ravel()
-                        if np.any(coeff):
-                            tuv_list.append((t, u, v, coeff))
-            L_ij = ix + jx + iy + jy + iz + jz
-            pairs.append((i, j, p, P, L_ij, tuv_list))
-
-    # Loop over unique pair-of-pairs (ij <= kl) with exact Cauchy-Schwarz screening
-    n_pairs = len(pairs)
-    pref_const = 2.0 * (math.pi ** 2.5)
-
-    # Evaluate primitive quartets in batches. All rows in a batch share
-    # primitive dimensions and maximum Hermite order, but not exponents.
-    def evaluate(ab, cd):
-        groups = {}
-        for row, (a, b) in enumerate(zip(ab, cd)):
-            key = (pairs[a][2].size, pairs[b][2].size, pairs[a][4] + pairs[b][4])
-            groups.setdefault(key, []).append(row)
-        values = np.zeros(len(ab))
-        for (na, nb, order), rows in groups.items():
-            chunk = max(1, 16384 // (na * nb))
-            for start in range(0, len(rows), chunk):
-                ids = rows[start:start + chunk]
-                left = [pairs[ab[i]] for i in ids]
-                right = [pairs[cd[i]] for i in ids]
-                p = np.stack([a[2] for a in left])[:, :, None]
-                q = np.stack([b[2] for b in right])[:, None, :]
-                PQ = (np.stack([a[3] for a in left])[:, :, None, :]
-                      - np.stack([b[3] for b in right])[:, None, :, :])
-                pref = pref_const / (p * q * np.sqrt(p + q))
-                table = hermite_R_table(order, p * q / (p + q), PQ)
-                terms = {}
-                for k, (a, b) in enumerate(zip(left, right)):
-                    for t, u, v, ca in a[5]:
-                        for x, y, z, cb in b[5]:
-                            key = (t + x, u + y, v + z)
-                            terms.setdefault(key, []).append((k, ca, cb, (-1)**(x+y+z)))
-                result = np.zeros(len(ids))
-                for key, entries in terms.items():
-                    indices, ca, cb, signs = zip(*entries)
-                    idx = np.asarray(indices)
-                    integrals = np.einsum("ki,kij,kj->k", np.asarray(ca),
-                                          (pref * table[key])[idx], np.asarray(cb))
-                    np.add.at(result, idx, signs * integrals)
-                values[ids] = result
-        return values
-
-    indices = np.arange(n_pairs)
-    diagonal = evaluate(indices, indices)
-    diag_bounds = np.sqrt(np.maximum(diagonal, 0.0))
-
-    # Exact reflection-plane parity screening when all basis centers lie on the z-axis (x=y=0)
-    on_z_axis = all((abs(g.center[0]) < 1e-14 and abs(g.center[1]) < 1e-14) for g in cgtos)
-    pair_xpar = [(cgtos[p_[0]].ang[0] + cgtos[p_[1]].ang[0]) & 1 for p_ in pairs]
-    pair_ypar = [(cgtos[p_[0]].ang[1] + cgtos[p_[1]].ang[1]) & 1 for p_ in pairs]
-
-    max_bound = float(diag_bounds.max(initial=0.0))
-    ab, cd = [], []
-    for idx_ab in range(n_pairs):
-        if diag_bounds[idx_ab] * max_bound < eri_tol:
-            continue
-        xab, yab = pair_xpar[idx_ab], pair_ypar[idx_ab]
-        for idx_cd in range(idx_ab + 1, n_pairs):
-            if diag_bounds[idx_ab] * diag_bounds[idx_cd] < eri_tol:
-                continue
-            if on_z_axis and ((xab ^ pair_xpar[idx_cd]) or (yab ^ pair_ypar[idx_cd])):
-                continue
-            ab.append(idx_ab)
-            cd.append(idx_cd)
-    values = evaluate(ab, cd)
-    keep = indices[diag_bounds**2 >= eri_tol]
-    pq = np.array([(a[0], a[1]) for a in pairs], dtype=np.intp)
-    i, j = pq[np.concatenate((np.asarray(ab, dtype=np.intp), keep))].T
-    k, l = pq[np.concatenate((np.asarray(cd, dtype=np.intp), keep))].T
-    values = np.concatenate((values, diagonal[keep]))
-    eri[i, j, k, l] = eri[j, i, k, l] = eri[i, j, l, k] = eri[j, i, l, k] = values
-    eri[k, l, i, j] = eri[l, k, i, j] = eri[k, l, j, i] = eri[l, k, j, i] = values
-
-    return eri
+def _r_steps():
+    steps = np.zeros((len(_XYZ), 4), dtype=np.int64)
+    for i, xyz in enumerate(_XYZ[1:], 1):
+        axis = next(k for k, v in enumerate(xyz) if v)
+        prev = list(xyz)
+        prev[axis] -= 1
+        first = _INDEX[tuple(prev)]
+        second = 0
+        if prev[axis]:
+            prev[axis] -= 1
+            second = _INDEX[tuple(prev)]
+        steps[i] = axis, first, second, xyz[axis]-1
+    return steps
 
 
-def compute_molecular_integrals(
-    atoms: Sequence[Tuple[int, Sequence[float]]],
-    basis_name: str,
-    basis_json_path: str | Path,
-    eri_tol: float = 1e-13,
-) -> Dict[str, np.ndarray | float | str | Tuple[int, ...]]:
-    """
-    Compute all molecular integrals transformed into the target basis
-    (pure spherical d-functions if specified by BSE), plus nuclear repulsion energy.
-    """
-    cgtos, C, basis_atom_idx = build_basis(atoms, basis_name, basis_json_path)
-    S_c, T_c, V_c = compute_1e_integrals(cgtos, atoms)
-    eri_c = compute_eri(cgtos, eri_tol=eri_tol)
+_STEPS = _r_steps()
 
-    # Transform to spherical basis if C != I
-    if C.shape[0] != C.shape[1] or not np.allclose(C, np.eye(C.shape[0])):
-        S = C.T @ S_c @ C
-        T = C.T @ T_c @ C
-        V = C.T @ V_c @ C
-        eri = np.einsum("pi,qj,rk,sl,pqrs->ijkl", C, C, C, C, eri_c, optimize=True)
+
+@njit(cache=True)
+def _coulomb(order, rho, delta, r, boys):
+    """Fill R^0 in-place. Start Boys recursion at its numerically stable end."""
+    t = rho * (delta[0]**2 + delta[1]**2 + delta[2]**2)
+    e = math.exp(-t)
+    if t < order + 1.0:
+        # Positive Kummer series for the highest order, followed by descent.
+        term = 1.0 / (2*order + 1)
+        total = term
+        k = 1
+        while term > 1e-17 * total:
+            term *= t / (order + k + 0.5)
+            total += term
+            k += 1
+        boys[order] = e * total
+        for n in range(order, 0, -1):
+            boys[n-1] = (2*t*boys[n] + e) / (2*n-1)
     else:
-        S, T, V, eri = S_c, T_c, V_c, eri_c
+        boys[0] = 0.5 * math.sqrt(math.pi/t) * math.erf(math.sqrt(t))
+        for n in range(order):
+            boys[n+1] = ((2*n+1)*boys[n] - e) / (2*t)
+    scale = 1.0
+    for n in range(order+1):
+        boys[n] *= scale
+        scale *= -2*rho
+    for n in range(order, -1, -1):
+        # Descending indices leave both lower-degree parents intact.
+        for i in range(_N[order-n]-1, 0, -1):
+            axis, a, b, m = _STEPS[i]
+            r[i] = delta[axis] * r[a] + m * r[b]
+        r[0] = boys[n]
 
-    # Nuclear repulsion energy
+
+@njit(cache=True)
+def _axis_table(E, i, j, a, b, dist):
+    """One Cartesian axis. The Gaussian product prefactor is applied separately."""
+    p = a+b
+    E.fill(0.0)
+    E[0, 0, 0] = 1.0
+    for x in range(i+1):
+        for y in range(j+1):
+            if x+y == 0:
+                continue
+            u, v = (x-1, y) if x else (x, y-1)
+            shift = (-b if x else a) * dist / p
+            for t in range(x+y+1):
+                val = shift * E[u, v, t] + (t+1) * E[u, v, t+1]
+                if t:
+                    val += 0.5/p * E[u, v, t-1]
+                E[x, y, t] = val
+
+
+@njit(cache=True)
+def _kinetic(E, i, j, b):
+    d = b*(2*j+1)*E[i, j, 0] - 2*b*b*E[i, j+2, 0]
+    if j >= 2:
+        d -= 0.5*j*(j-1)*E[i, j-2, 0]
+    return d
+
+
+@njit(cache=True)
+def _prepare(pairs, starts, centers, angular, exps, weights, counts, nuclei, charges):
+    """Expand each primitive product once for S, T, V and both sides of the ERI."""
+    size = starts[-1]
+    products = np.empty((size, 4))
+    # At most (2+1)^3 terms for any Cartesian product with total degree <= 6.
+    indices = np.empty((size, 27), dtype=np.int32)
+    coeff = np.empty((size, 27))
+    signed = np.empty_like(coeff)
+    nnz = np.empty(size, dtype=np.int32)
+    one = np.zeros((3, len(centers), len(centers)))
+    Ex, Ey, Ez = np.empty((3, 4, 6, 10))
+    r, boys, delta = np.empty(455), np.empty(13), np.empty(3)
+    one_body = len(nuclei) > 0
+    extra = 2 if one_body else 0
+    for row in range(len(pairs)):
+        i, j = pairs[row]
+        ix, iy, iz = angular[i]
+        jx, jy, jz = angular[j]
+        order = ix+iy+iz+jx+jy+jz
+        ab = centers[i] - centers[j]
+        dist2 = ab[0]**2 + ab[1]**2 + ab[2]**2
+        h = starts[row]
+        s_val = t_val = v_val = 0.0
+        for ai in range(counts[i]):
+            a = exps[i, ai]
+            for bj in range(counts[j]):
+                b = exps[j, bj]
+                p = a+b
+                products[h, 0] = p
+                for axis in range(3):
+                    products[h, axis+1] = centers[i, axis] - b/p * ab[axis]
+                w = weights[i, ai] * weights[j, bj] * math.exp(-a*b/p*dist2)
+                _axis_table(Ex, ix, jx+extra, a, b, ab[0])
+                _axis_table(Ey, iy, jy+extra, a, b, ab[1])
+                _axis_table(Ez, iz, jz+extra, a, b, ab[2])
+                k = 0
+                for x in range(ix+jx+1):
+                    for y in range(iy+jy+1):
+                        xy = w * Ex[ix, jx, x] * Ey[iy, jy, y]
+                        for z in range(iz+jz+1):
+                            value = xy * Ez[iz, jz, z]
+                            if value != 0:
+                                idx = _INDEX[x, y, z]
+                                indices[h, k] = idx
+                                coeff[h, k] = value
+                                signed[h, k] = value * _SIGN[idx]
+                                k += 1
+                nnz[h] = k
+                if one_body:
+                    sx, sy, sz = Ex[ix, jx, 0], Ey[iy, jy, 0], Ez[iz, jz, 0]
+                    pref = w * (math.pi/p)**1.5
+                    s_val += pref * sx * sy * sz
+                    t_val += pref * (_kinetic(Ex, ix, jx, b) * sy * sz
+                                     + sx * _kinetic(Ey, iy, jy, b) * sz
+                                     + sx * sy * _kinetic(Ez, iz, jz, b))
+                    for c in range(len(nuclei)):
+                        if charges[c] == 0:
+                            continue
+                        for axis in range(3):
+                            delta[axis] = products[h, axis+1] - nuclei[c, axis]
+                        _coulomb(order, p, delta, r, boys)
+                        acc = 0.0
+                        for u in range(k):
+                            acc += coeff[h, u] * r[indices[h, u]]
+                        v_val -= charges[c] * (2*math.pi/p) * acc
+                h += 1
+        one[0, i, j] = one[0, j, i] = s_val
+        one[1, i, j] = one[1, j, i] = t_val
+        one[2, i, j] = one[2, j, i] = v_val
+    return one, (products, indices, coeff, signed, nnz)
+
+
+def _pair_data(cgtos, nuclei=None, charges=()):
+    """Group AO pairs with identical primitive product centers, exponents and L."""
+    if not cgtos:
+        raise ValueError("Expected a nonempty basis")
+    shells = {}
+    counts = np.array([len(g.exps) for g in cgtos], dtype=np.int64)
+    exps = np.zeros((len(cgtos), counts.max()))
+    weights = np.zeros_like(exps)
+    centers = np.array([g.center for g in cgtos], dtype=float)
+    angular = np.array([g.ang for g in cgtos], dtype=np.int64)
+    if centers.shape != (len(cgtos), 3):
+        raise ValueError("Expected three coordinates per GTO")
+    for i, g in enumerate(cgtos):
+        l = sum(g.ang)
+        if l not in CART_ORDER or tuple(g.ang) not in CART_ORDER[l]:
+            raise ValueError(f"Invalid Cartesian angular momentum {g.ang}")
+        if not counts[i] or len(g.coeffs) != counts[i]:
+            raise ValueError("Invalid contraction length")
+        exps[i, :counts[i]], weights[i, :counts[i]] = g.exps, g.coeffs
+        key = l, tuple(g.center), tuple(g.exps)
+        shells.setdefault(key, []).append(i)
+    groups = list(shells.values())
+    pairs, offsets, orders = [], [0], []
+    for a, left in enumerate(groups):
+        for b, right in enumerate(groups[:a+1]):
+            pairs.extend((i, j) for i in left for j in right if a != b or i >= j)
+            offsets.append(len(pairs))
+            orders.append(sum(cgtos[left[0]].ang) + sum(cgtos[right[0]].ang))
+    pairs = np.asarray(pairs, dtype=np.int64)
+    starts = np.zeros(len(pairs)+1, dtype=np.int64)
+    starts[1:] = np.cumsum(counts[pairs[:, 0]] * counts[pairs[:, 1]])
+    if nuclei is None:
+        nuclei = np.empty((0, 3))
+    one, data = _prepare(pairs, starts, centers, angular, exps, weights, counts,
+                         nuclei, np.asarray(charges, dtype=float))
+    return one, (pairs, np.asarray(offsets), np.asarray(orders), starts, data)
+
+
+@njit(cache=True)
+def _quartet(a, b, offsets, orders, starts, data, out, r, boys, delta):
+    """Accumulate one shell quartet into the lower triangle of the pair matrix."""
+    products, indices, coeff, signed, nnz = data
+    ia, ib = offsets[a], offsets[b]
+    order = orders[a] + orders[b]
+    for u in range(starts[ia+1] - starts[ia]):
+        x = starts[ia] + u
+        p = products[x, 0]
+        for v in range(starts[ib+1] - starts[ib]):
+            y = starts[ib] + v
+            q = products[y, 0]
+            for axis in range(3):
+                delta[axis] = products[x, axis+1] - products[y, axis+1]
+            _coulomb(order, p*q/(p+q), delta, r, boys)
+            pref = 2*math.pi**2.5 / (p*q*math.sqrt(p+q))
+            for i in range(ia, offsets[a+1]):
+                h = starts[i] + u
+                for j in range(ib, min(i+1, offsets[b+1])):
+                    k = starts[j] + v
+                    total = 0.0
+                    for m in range(nnz[h]):
+                        t = indices[h, m]
+                        value = 0.0
+                        for n in range(nnz[k]):
+                            value += signed[k, n] * r[_SUM[t, indices[k, n]]]
+                        total += coeff[h, m] * value
+                    out[i, j] += pref * total
+
+
+@njit(cache=True, parallel=True)
+def _off_diagonal(offsets, orders, starts, data, bounds, tol, out):
+    # Each task owns a disjoint shell quartet. Flatten the triangular work list.
+    ng = len(orders)
+    for task in prange(ng*(ng-1)//2):
+        a = int((1.0 + math.sqrt(1.0 + 8.0*task)) * 0.5)
+        b = int(task) - a*(a-1)//2
+        if bounds[a] * bounds[b] >= tol:
+            _quartet(a, b, offsets, orders, starts, data, out,
+                     np.empty(455), np.empty(13), np.empty(3))
+
+
+@njit(cache=True)
+def _diagonal(offsets, orders, starts, data, out):
+    bounds = np.zeros(len(orders))
+    r, boys, delta = np.empty(455), np.empty(13), np.empty(3)
+    for a in range(len(orders)):
+        _quartet(a, a, offsets, orders, starts, data, out, r, boys, delta)
+        for i in range(offsets[a], offsets[a+1]):
+            bounds[a] = max(bounds[a], math.sqrt(max(out[i, i], 0.0)))
+    return bounds
+
+
+def _transform_pairs(packed, lookup, transform, i, j):
+    """Apply the sparse AO-pair transformation on each side without a dense Kronecker product."""
+    components = [np.flatnonzero(col) for col in transform.T]
+    rows = []
+    for a, b in zip(i, j):
+        x, y = components[a][:, None], components[b]
+        rows.append((lookup[x, y].ravel(), (transform[x, a] * transform[y, b]).ravel()))
+    for _ in range(2):
+        result = np.empty((len(rows), packed.shape[1]))
+        for k, (indices, weights) in enumerate(rows):
+            result[k] = weights @ packed[indices]
+        packed = result.T
+    return (packed + packed.T) * 0.5
+
+
+def _eri_from_pairs(pair_data, eri_tol, transform=None):
+    if not np.isfinite(eri_tol) or eri_tol < 0:
+        raise ValueError("Expected a finite, nonnegative ERI tolerance")
+    pairs, offsets, orders, starts, data = pair_data
+    packed = np.zeros((len(pairs), len(pairs)))
+    bounds = _diagonal(offsets, orders, starts, data, packed)
+    _off_diagonal(offsets, orders, starts, data, bounds, eri_tol, packed)
+    # Apply individual Schwarz products before the basis change, including
+    # diagonal entries. Use the unscreened diagonal for every bound.
+    if eri_tol:
+        norms = np.sqrt(np.maximum(packed.diagonal(), 0.0))
+        packed[np.multiply.outer(norms, norms) < eri_tol] = 0.0
+    packed += np.tril(packed, -1).T
+    n = int(pairs.max()) + 1
+    lookup = np.empty((n, n), dtype=np.int64)
+    i, j = pairs.T
+    lookup[i, j] = lookup[j, i] = np.arange(len(pairs))
+    if transform is not None:
+        # Transform in pair space before expanding the eight permutations.
+        # Each spherical AO uses at most three normalized Cartesian AOs.
+        n = transform.shape[1]
+        i, j = np.tril_indices(n)
+        packed = _transform_pairs(packed, lookup, transform, i, j)
+        lookup = np.empty((n, n), dtype=np.int64)
+        lookup[i, j] = lookup[j, i] = np.arange(len(i))
+    return packed[lookup[:, :, None, None], lookup]
+
+
+def compute_1e_integrals(cgtos: Sequence[CGTO], atoms):
+    """Cartesian S, T and V for the supplied basis and nuclear point charges."""
+    _, centers, charges = _parse_atoms(atoms)
+    one, _ = _pair_data(cgtos, centers, charges)
+    return tuple(one)
+
+
+def compute_eri(cgtos: Sequence[CGTO] | Basis, eri_tol: float = 1e-13) -> np.ndarray:
+    """Return (ij|kl) for Cartesian CGTOs or in the target basis for a full Basis."""
+    transform = None
+    if isinstance(cgtos, Basis):
+        cgtos, c, _ = cgtos
+        if c.shape[0] != c.shape[1]:
+            transform = c
+    return _eri_from_pairs(_pair_data(cgtos)[1], eri_tol, transform)
+
+
+def compute_molecular_integrals(atoms, basis_name: str, basis_json_path: str | Path = BASIS_JSON,
+                                eri_tol: float = 1e-13, *, spherical: bool | None = None) -> dict:
+    """Compute molecular integrals in atomic units. Ghosts retain basis functions only.
+
+    Atom formats: (Z or symbol, xyz_bohr), ("Bq_H", xyz_bohr), or
+    (Z or symbol, xyz_bohr, effective_charge). Use eri_tol=0 to disable screening.
+    """
+    elements, centers, charges = _parse_atoms(atoms)
     e_nuc = 0.0
-    for a in range(len(atoms)):
-        Za, Ra = atoms[a][0], np.asarray(atoms[a][1], dtype=np.float64)
-        for b in range(a + 1, len(atoms)):
-            Zb, Rb = atoms[b][0], np.asarray(atoms[b][1], dtype=np.float64)
-            e_nuc += Za * Zb / float(np.linalg.norm(Ra - Rb))
-
+    for a, za in enumerate(charges):
+        for b, zb in enumerate(charges[:a]):
+            if za and zb:
+                dist = float(np.linalg.norm(centers[a] - centers[b]))
+                if dist == 0:
+                    raise ValueError("Coincident charged nuclei")
+                e_nuc += za * zb / dist
+    basis = _build_basis(elements, centers, basis_name, basis_json_path, spherical)
+    cgtos, C, basis_atom_idx = basis
+    one, pairs = _pair_data(cgtos, centers, charges)
+    transform = C if C.shape[0] != C.shape[1] else None
+    S, T, V = one if transform is None else C.T @ one @ C
+    eri = _eri_from_pairs(pairs, eri_tol, transform)
     return {
-        "S": S,
-        "T": T,
-        "V": V,
-        "H_core": T + V,
-        "eri": eri,
-        "E_nuc": e_nuc,
+        "S": S, "T": T, "V": V, "H_core": T + V, "eri": eri, "E_nuc": e_nuc,
         "n_basis": S.shape[0],
         "basis_atom_idx": basis_atom_idx,
         "basis_parity": np.array([(-1)**sum(cgtos[i].ang) for i in np.argmax(abs(C), axis=0)]),
-        "atomic_numbers": tuple(z for z, _ in atoms),
+        "atomic_numbers": charges,
+        "nuclear_charges": charges,
+        "basis_atomic_numbers": elements,
         "basis_name": basis_name,
         "basis_json_path": str(Path(basis_json_path).resolve()),
+        **basis.metadata,
     }
+
+
+compute_integrals = compute_molecular_integrals

@@ -94,6 +94,63 @@
             ]
           }
         ]
+      },
+      "4": {
+        "electron_shells": [
+          {
+            "function_type": "gto",
+            "region": "",
+            "angular_momentum": [
+              0
+            ],
+            "exponents": [
+              "0.3016787069E+02",
+              "0.5495115306E+01",
+              "0.1487192653E+01"
+            ],
+            "coefficients": [
+              [
+                "0.1543289673E+00",
+                "0.5353281423E+00",
+                "0.4446345422E+00"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto",
+            "region": "",
+            "angular_momentum": [
+              0,
+              1
+            ],
+            "exponents": [
+              "0.1314833110E+01",
+              "0.3055389383E+00",
+              "0.9937074560E-01"
+            ],
+            "coefficients": [
+              [
+                "-0.9996722919E-01",
+                "0.3995128261E+00",
+                "0.7001154689E+00"
+              ],
+              [
+                "0.1559162750E+00",
+                "0.6076837186E+00",
+                "0.3919573931E+00"
+              ]
+            ]
+          }
+        ],
+        "references": [
+          {
+            "reference_description": "STO-3G Minimal Basis (3 functions/AO)",
+            "reference_keys": [
+              "hehre1969a",
+              "hehre1970a"
+            ]
+          }
+        ]
       }
     },
     "version": "1",
@@ -241,6 +298,87 @@
             "reference_description": "6-31G Split-valence basis set",
             "reference_keys": [
               "dill1975a"
+            ]
+          }
+        ]
+      },
+      "4": {
+        "electron_shells": [
+          {
+            "function_type": "gto",
+            "region": "valence",
+            "angular_momentum": [
+              0
+            ],
+            "exponents": [
+              "0.1264585690E+04",
+              "0.1899368060E+03",
+              "0.4315908900E+02",
+              "0.1209866270E+02",
+              "0.3806323220E+01",
+              "0.1272890300E+01"
+            ],
+            "coefficients": [
+              [
+                "0.1944757590E-02",
+                "0.1483505200E-01",
+                "0.7209054629E-01",
+                "0.2371541500E+00",
+                "0.4691986519E+00",
+                "0.3565202279E+00"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto",
+            "region": "valence",
+            "angular_momentum": [
+              0,
+              1
+            ],
+            "exponents": [
+              "0.3196463098E+01",
+              "0.7478133038E+00",
+              "0.2199663302E+00"
+            ],
+            "coefficients": [
+              [
+                "-0.1126487285E+00",
+                "-0.2295064079E+00",
+                "0.1186916764E+01"
+              ],
+              [
+                "0.5598019980E-01",
+                "0.2615506110E+00",
+                "0.7939723389E+00"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto",
+            "region": "valence",
+            "angular_momentum": [
+              0,
+              1
+            ],
+            "exponents": [
+              "0.8230990070E-01"
+            ],
+            "coefficients": [
+              [
+                "0.1000000000E+01"
+              ],
+              [
+                "0.1000000000E+01"
+              ]
+            ]
+          }
+        ],
+        "references": [
+          {
+            "reference_description": "6-31G Split-valence basis set",
+            "reference_keys": [
+              "binkley1977a"
             ]
           }
         ]
@@ -436,6 +574,108 @@
             ]
           }
         ]
+      },
+      "4": {
+        "electron_shells": [
+          {
+            "function_type": "gto",
+            "region": "valence",
+            "angular_momentum": [
+              0
+            ],
+            "exponents": [
+              "0.1264585690E+04",
+              "0.1899368060E+03",
+              "0.4315908900E+02",
+              "0.1209866270E+02",
+              "0.3806323220E+01",
+              "0.1272890300E+01"
+            ],
+            "coefficients": [
+              [
+                "0.1944757590E-02",
+                "0.1483505200E-01",
+                "0.7209054629E-01",
+                "0.2371541500E+00",
+                "0.4691986519E+00",
+                "0.3565202279E+00"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto",
+            "region": "valence",
+            "angular_momentum": [
+              0,
+              1
+            ],
+            "exponents": [
+              "0.3196463098E+01",
+              "0.7478133038E+00",
+              "0.2199663302E+00"
+            ],
+            "coefficients": [
+              [
+                "-0.1126487285E+00",
+                "-0.2295064079E+00",
+                "0.1186916764E+01"
+              ],
+              [
+                "0.5598019980E-01",
+                "0.2615506110E+00",
+                "0.7939723389E+00"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto",
+            "region": "valence",
+            "angular_momentum": [
+              0,
+              1
+            ],
+            "exponents": [
+              "0.8230990070E-01"
+            ],
+            "coefficients": [
+              [
+                "0.1000000000E+01"
+              ],
+              [
+                "0.1000000000E+01"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto_cartesian",
+            "region": "valence",
+            "angular_momentum": [
+              2
+            ],
+            "exponents": [
+              "0.4000000000E+00"
+            ],
+            "coefficients": [
+              [
+                "1.0000000"
+              ]
+            ]
+          }
+        ],
+        "references": [
+          {
+            "reference_description": "6-31G Split-valence basis set",
+            "reference_keys": [
+              "binkley1977a"
+            ]
+          },
+          {
+            "reference_description": "Polarization for 6-31G split-valence basis set",
+            "reference_keys": [
+              "gaussian09e01"
+            ]
+          }
+        ]
       }
     },
     "version": "1",
@@ -608,6 +848,113 @@
             ],
             "exponents": [
               "1.144000E-01"
+            ],
+            "coefficients": [
+              [
+                "1.0000000"
+              ]
+            ]
+          }
+        ],
+        "references": [
+          {
+            "reference_description": "Common functions for cc-pVDZ and similar",
+            "reference_keys": [
+              "prascher2011a"
+            ]
+          }
+        ]
+      },
+      "4": {
+        "electron_shells": [
+          {
+            "function_type": "gto",
+            "region": "",
+            "angular_momentum": [
+              0
+            ],
+            "exponents": [
+              "2.940000E+03",
+              "4.412000E+02",
+              "1.005000E+02",
+              "2.843000E+01",
+              "9.169000E+00",
+              "3.196000E+00",
+              "1.159000E+00",
+              "1.811000E-01",
+              "5.890000E-02"
+            ],
+            "coefficients": [
+              [
+                "6.800000E-04",
+                "5.236000E-03",
+                "2.660600E-02",
+                "9.999300E-02",
+                "2.697020E-01",
+                "4.514690E-01",
+                "2.950740E-01",
+                "1.258700E-02",
+                "-3.756000E-03"
+              ],
+              [
+                "-1.230000E-04",
+                "-9.660000E-04",
+                "-4.831000E-03",
+                "-1.931400E-02",
+                "-5.328000E-02",
+                "-1.207230E-01",
+                "-1.334350E-01",
+                "5.307670E-01",
+                "5.801170E-01"
+              ],
+              [
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "1.000000E+00"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto",
+            "region": "",
+            "angular_momentum": [
+              1
+            ],
+            "exponents": [
+              "3.619000E+00",
+              "7.110000E-01",
+              "1.951000E-01",
+              "6.018000E-02"
+            ],
+            "coefficients": [
+              [
+                "2.911100E-02",
+                "1.693650E-01",
+                "5.134580E-01",
+                "4.793380E-01"
+              ],
+              [
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "1.000000E+00"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto_spherical",
+            "region": "",
+            "angular_momentum": [
+              2
+            ],
+            "exponents": [
+              "2.354000E-01"
             ],
             "coefficients": [
               [
@@ -894,6 +1241,165 @@
             ]
           }
         ]
+      },
+      "4": {
+        "electron_shells": [
+          {
+            "function_type": "gto",
+            "region": "",
+            "angular_momentum": [
+              0
+            ],
+            "exponents": [
+              "6.863000E+03",
+              "1.030000E+03",
+              "2.347000E+02",
+              "6.656000E+01",
+              "2.169000E+01",
+              "7.734000E+00",
+              "2.916000E+00",
+              "1.130000E+00",
+              "2.577000E-01",
+              "1.101000E-01",
+              "4.409000E-02"
+            ],
+            "coefficients": [
+              [
+                "2.360000E-04",
+                "1.826000E-03",
+                "9.452000E-03",
+                "3.795700E-02",
+                "1.199650E-01",
+                "2.821620E-01",
+                "4.274040E-01",
+                "2.662780E-01",
+                "1.819300E-02",
+                "-7.275000E-03",
+                "1.903000E-03"
+              ],
+              [
+                "-4.300000E-05",
+                "-3.330000E-04",
+                "-1.736000E-03",
+                "-7.012000E-03",
+                "-2.312600E-02",
+                "-5.813800E-02",
+                "-1.145560E-01",
+                "-1.359080E-01",
+                "2.280260E-01",
+                "5.774410E-01",
+                "3.178730E-01"
+              ],
+              [
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "1.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00"
+              ],
+              [
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "1.000000E+00"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto",
+            "region": "",
+            "angular_momentum": [
+              1
+            ],
+            "exponents": [
+              "7.436000E+00",
+              "1.577000E+00",
+              "4.352000E-01",
+              "1.438000E-01",
+              "4.994000E-02"
+            ],
+            "coefficients": [
+              [
+                "1.073600E-02",
+                "6.285400E-02",
+                "2.481800E-01",
+                "5.236990E-01",
+                "3.534250E-01"
+              ],
+              [
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "1.000000E+00",
+                "0.000000E+00"
+              ],
+              [
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "1.000000E+00"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto_spherical",
+            "region": "",
+            "angular_momentum": [
+              2
+            ],
+            "exponents": [
+              "3.493000E-01",
+              "1.724000E-01"
+            ],
+            "coefficients": [
+              [
+                "1.000000E+00",
+                "0.000000E+00"
+              ],
+              [
+                "0.000000E+00",
+                "1.000000E+00"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto_spherical",
+            "region": "",
+            "angular_momentum": [
+              3
+            ],
+            "exponents": [
+              "3.423000E-01"
+            ],
+            "coefficients": [
+              [
+                "1.0000000"
+              ]
+            ]
+          }
+        ],
+        "references": [
+          {
+            "reference_description": "Common functions for cc-pVTZ and similar",
+            "reference_keys": [
+              "prascher2011a"
+            ]
+          }
+        ]
       }
     },
     "version": "1",
@@ -913,5 +1419,526 @@
       "rifit": "cc-pvtz-rifit"
     },
     "name": "cc-pVTZ"
+  },
+  "cc-pvqz": {
+    "molssi_bse_schema": {
+      "schema_type": "complete",
+      "schema_version": "0.1"
+    },
+    "revision_description": "Data from ccRepo/Grant Hill",
+    "revision_date": "2018-10-03",
+    "elements": {
+      "1": {
+        "electron_shells": [
+          {
+            "function_type": "gto",
+            "region": "",
+            "angular_momentum": [
+              0
+            ],
+            "exponents": [
+              "8.264000E+01",
+              "1.241000E+01",
+              "2.824000E+00",
+              "7.977000E-01",
+              "2.581000E-01",
+              "8.989000E-02"
+            ],
+            "coefficients": [
+              [
+                "2.006000E-03",
+                "1.534300E-02",
+                "7.557900E-02",
+                "2.568750E-01",
+                "4.973680E-01",
+                "2.961330E-01"
+              ],
+              [
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "1.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00"
+              ],
+              [
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "1.000000E+00",
+                "0.000000E+00"
+              ],
+              [
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "1.000000E+00"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto",
+            "region": "",
+            "angular_momentum": [
+              1
+            ],
+            "exponents": [
+              "2.292000E+00",
+              "8.380000E-01",
+              "2.920000E-01"
+            ],
+            "coefficients": [
+              [
+                "1.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00"
+              ],
+              [
+                "0.000000E+00",
+                "1.000000E+00",
+                "0.000000E+00"
+              ],
+              [
+                "0.000000E+00",
+                "0.000000E+00",
+                "1.000000E+00"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto_spherical",
+            "region": "",
+            "angular_momentum": [
+              2
+            ],
+            "exponents": [
+              "2.062000E+00",
+              "6.620000E-01"
+            ],
+            "coefficients": [
+              [
+                "1.000000E+00",
+                "0.000000E+00"
+              ],
+              [
+                "0.000000E+00",
+                "1.000000E+00"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto_spherical",
+            "region": "",
+            "angular_momentum": [
+              3
+            ],
+            "exponents": [
+              "1.397000E+00"
+            ],
+            "coefficients": [
+              [
+                "1.0000000"
+              ]
+            ]
+          }
+        ],
+        "references": [
+          {
+            "reference_description": "The cc-pVQZ basis set",
+            "reference_keys": [
+              "dunning1989a"
+            ]
+          }
+        ]
+      }
+    },
+    "version": "1",
+    "function_types": [
+      "gto",
+      "gto_spherical"
+    ],
+    "names": [
+      "cc-pVQZ"
+    ],
+    "tags": [],
+    "family": "dunning",
+    "description": "cc-pVQZ",
+    "role": "orbital",
+    "auxiliaries": {
+      "jkfit": "cc-pvqz-jkfit",
+      "rifit": "cc-pvqz-rifit"
+    },
+    "name": "cc-pVQZ"
+  },
+  "cc-pcvdz": {
+    "molssi_bse_schema": {
+      "schema_type": "complete",
+      "schema_version": "0.1"
+    },
+    "revision_description": "Data from the original Basis Set Exchange",
+    "revision_date": "2007-01-15",
+    "elements": {
+      "3": {
+        "electron_shells": [
+          {
+            "function_type": "gto",
+            "region": "valence",
+            "angular_momentum": [
+              0
+            ],
+            "exponents": [
+              "1469.0000000",
+              "220.5000000",
+              "50.2600000",
+              "14.2400000",
+              "4.5810000",
+              "1.5800000",
+              "0.5640000",
+              "0.0734500",
+              "0.0280500"
+            ],
+            "coefficients": [
+              [
+                "0.0007660",
+                "0.0058920",
+                "0.0296710",
+                "0.1091800",
+                "0.2827890",
+                "0.4531230",
+                "0.2747740",
+                "0.0097510",
+                "-0.0031800"
+              ],
+              [
+                "-0.0001200",
+                "-0.0009230",
+                "-0.0046890",
+                "-0.0176820",
+                "-0.0489020",
+                "-0.0960090",
+                "-0.1363800",
+                "0.5751020",
+                "0.5176610"
+              ],
+              [
+                "0.0000000",
+                "0.0000000",
+                "0.0000000",
+                "0.0000000",
+                "0.0000000",
+                "0.0000000",
+                "0.0000000",
+                "0.0000000",
+                "1.0000000"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto",
+            "region": "valence",
+            "angular_momentum": [
+              1
+            ],
+            "exponents": [
+              "1.5340000",
+              "0.2749000",
+              "0.0736200",
+              "0.0240300"
+            ],
+            "coefficients": [
+              [
+                "0.0227840",
+                "0.1391070",
+                "0.5003750",
+                "0.5084740"
+              ],
+              [
+                "0.0000000",
+                "0.0000000",
+                "0.0000000",
+                "1.0000000"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto_spherical",
+            "region": "valence",
+            "angular_momentum": [
+              2
+            ],
+            "exponents": [
+              "0.1239000"
+            ],
+            "coefficients": [
+              [
+                "1.0000000"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto",
+            "region": "",
+            "angular_momentum": [
+              0
+            ],
+            "exponents": [
+              "0.9060000"
+            ],
+            "coefficients": [
+              [
+                "1.0000000"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto",
+            "region": "",
+            "angular_momentum": [
+              1
+            ],
+            "exponents": [
+              "3.2420000"
+            ],
+            "coefficients": [
+              [
+                "1.0000000"
+              ]
+            ]
+          }
+        ],
+        "references": [
+          {
+            "reference_description": "cc-pVDZ",
+            "reference_keys": [
+              "feller1996a",
+              "schuchardt2007a"
+            ]
+          },
+          {
+            "reference_description": "Core/valence Functions (cc-pCVQZ)",
+            "reference_keys": [
+              "feller1996a",
+              "schuchardt2007a"
+            ]
+          }
+        ]
+      },
+      "4": {
+        "electron_shells": [
+          {
+            "function_type": "gto",
+            "region": "valence",
+            "angular_momentum": [
+              0
+            ],
+            "exponents": [
+              "2940.0000000",
+              "441.2000000",
+              "100.5000000",
+              "28.4300000",
+              "9.1690000",
+              "3.1960000",
+              "1.1590000",
+              "0.1811000",
+              "0.0589000"
+            ],
+            "coefficients": [
+              [
+                "0.0006800",
+                "0.0052360",
+                "0.0266060",
+                "0.0999930",
+                "0.2697020",
+                "0.4514690",
+                "0.2950740",
+                "0.0125870",
+                "-0.0037560"
+              ],
+              [
+                "-0.0001230",
+                "-0.0009660",
+                "-0.0048310",
+                "-0.0193140",
+                "-0.0532800",
+                "-0.1207230",
+                "-0.1334350",
+                "0.5307670",
+                "0.5801170"
+              ],
+              [
+                "0.0000000",
+                "0.0000000",
+                "0.0000000",
+                "0.0000000",
+                "0.0000000",
+                "0.0000000",
+                "0.0000000",
+                "0.0000000",
+                "1.0000000"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto",
+            "region": "valence",
+            "angular_momentum": [
+              1
+            ],
+            "exponents": [
+              "3.6190000",
+              "0.7110000",
+              "0.1951000",
+              "0.0601800"
+            ],
+            "coefficients": [
+              [
+                "0.0291110",
+                "0.1693650",
+                "0.5134580",
+                "0.4793380"
+              ],
+              [
+                "0.0000000",
+                "0.0000000",
+                "0.0000000",
+                "1.0000000"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto_spherical",
+            "region": "valence",
+            "angular_momentum": [
+              2
+            ],
+            "exponents": [
+              "0.2380000"
+            ],
+            "coefficients": [
+              [
+                "1.0000000"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto",
+            "region": "",
+            "angular_momentum": [
+              0
+            ],
+            "exponents": [
+              "1.8600000"
+            ],
+            "coefficients": [
+              [
+                "1.0000000"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto",
+            "region": "",
+            "angular_momentum": [
+              1
+            ],
+            "exponents": [
+              "6.1630000"
+            ],
+            "coefficients": [
+              [
+                "1.0000000"
+              ]
+            ]
+          }
+        ],
+        "references": [
+          {
+            "reference_description": "cc-pVDZ",
+            "reference_keys": [
+              "feller1996a",
+              "schuchardt2007a"
+            ]
+          },
+          {
+            "reference_description": "Core/valence Functions (cc-pCVQZ)",
+            "reference_keys": [
+              "feller1996a",
+              "schuchardt2007a"
+            ]
+          }
+        ]
+      },
+      "1": {
+        "electron_shells": [
+          {
+            "function_type": "gto",
+            "region": "",
+            "angular_momentum": [
+              0
+            ],
+            "exponents": [
+              "1.301000E+01",
+              "1.962000E+00",
+              "4.446000E-01",
+              "1.220000E-01"
+            ],
+            "coefficients": [
+              [
+                "1.968500E-02",
+                "1.379770E-01",
+                "4.781480E-01",
+                "5.012400E-01"
+              ],
+              [
+                "0.000000E+00",
+                "0.000000E+00",
+                "0.000000E+00",
+                "1.000000E+00"
+              ]
+            ]
+          },
+          {
+            "function_type": "gto",
+            "region": "",
+            "angular_momentum": [
+              1
+            ],
+            "exponents": [
+              "7.270000E-01"
+            ],
+            "coefficients": [
+              [
+                "1.0000000"
+              ]
+            ]
+          }
+        ],
+        "references": [
+          {
+            "reference_description": "The cc-pVDZ basis set",
+            "reference_keys": [
+              "dunning1989a"
+            ]
+          }
+        ]
+      }
+    },
+    "version": "0",
+    "function_types": [
+      "gto",
+      "gto_spherical"
+    ],
+    "names": [
+      "cc-pCVDZ"
+    ],
+    "tags": [],
+    "family": "dunning",
+    "description": "DZP Double Zeta + Polarization + Tight Core",
+    "role": "orbital",
+    "auxiliaries": {},
+    "name": "cc-pCVDZ"
   }
 }

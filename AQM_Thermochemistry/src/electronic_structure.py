@@ -168,14 +168,14 @@ def run_rhf(ints, n_elec: int, max_iter: int = 120, tol: float = 1e-11, C_init=N
         C = X @ Q
     else:
         H = ints["H_core"]
-        if ints.get("atomic_numbers") == (1, 1):
+        if ints.get("atomic_numbers") in ((1, 1), (3, 3)):
             # Split degenerate atomic pairs only in the guess, favoring
             # gerade combinations under center exchange and spatial inversion.
             parity = ints["basis_parity"]
             swap = np.roll(np.diag(parity), len(S) // 2, axis=1)
             H = H - 1e-4 * S @ swap
         C = X @ eigh(X.T @ H @ X)[1]
-    lih = n == 2 and ints.get("atomic_numbers") in ((3, 1), (1, 3))
+    lih = n == 2 and ints.get("atomic_numbers") in ((3, 1), (1, 3), (4, 1), (1, 4))
     budget = min(max_iter, 80) if lih else max_iter
     result = _scf(ints, X, (n,), [C], budget, tol)
     remaining = max_iter - result["iterations"]
@@ -184,11 +184,11 @@ def run_rhf(ints, n_elec: int, max_iter: int = 120, tol: float = 1e-11, C_init=N
         # dissociation. Start instead with a delocalized Li 2s + H 1s pair.
         idx = ints["basis_atom_idx"]
         fragments = []
-        for Z in (3, 1):
+        for Z in (max(ints["atomic_numbers"]), 1):
             atom = ints["atomic_numbers"].index(Z)
             mask = np.flatnonzero(idx == atom)
             block = np.ix_(mask, mask)
-            Y = _orthogonalizer(S[block], n_required=2 if Z == 3 else 1)
+            Y = _orthogonalizer(S[block], n_required=2 if Z > 1 else 1)
             local = Y @ eigh(Y.T @ ints["H_core"][block] @ Y)[1]
             full = np.zeros((len(S), local.shape[1]))
             full[mask] = local
@@ -301,12 +301,12 @@ def run_mp2(
     n_occ = n_elec // 2
     C = rhf_res["C"]
     eps = rhf_res["eps"]
-    _, _, g = ao_to_mo(ints, C)
+
 
     # Occupied active: n_frozen .. n_occ-1; Virtual: n_occ .. n_mo-1
     o = slice(n_frozen, n_occ)
     v = slice(n_occ, C.shape[1])
-    g_ovov = g[o, v, o, v]  # (ia|jb)
+    g_ovov = np.einsum("pi,qa,rj,sb,pqrs->iajb", C[:,o], C[:,v], C[:,o], C[:,v], ints["eri"], optimize=True)  # (ia|jb)
     denom = (
         eps[o, None, None, None]
         + eps[None, None, o, None]
@@ -373,6 +373,7 @@ def run_fci(
     n_beta: int,
     n_frozen: int = 0,
     n_roots: int = 1,
+    *, dense=False,
 ) -> Dict[str, np.ndarray | float]:
     """
     Exact Second-Quantized Full Configuration Interaction (FCI) in the active
@@ -414,6 +415,43 @@ def run_fci(
     M = n_mo - n_frozen
     na = n_alpha - n_frozen
     nb = n_beta - n_frozen
+
+    if not dense and n_roots == 1 and na == 2 and nb in (1,2):
+        from quantum_extensions import solve_pair_ci, solve_fci_davidson_4e
+        sol = (solve_fci_davidson_4e(h_act,g_act,e_core,t_act) if nb == 2
+               else solve_pair_ci(h_act,g_act,nb))
+        e = sol["e_elec"] + e_core
+        t = t_core_exp + float(np.sum(sol["rdm1"]*t_act))
+        return dict(E_tot=e,E_elec=e-e_nuc,T_exp=t,V_exp=e-t,rdm1_act=sol["rdm1"],
+                    ci_vec=sol["civec"].reshape(math.comb(M,2),-1),n_det=sol["civec"].size,
+                    eigen_residual=sol["residual"],roots=np.array([e]),iterations=sol["n_iter"])
+
+    if not dense and n_roots == 1 and na == nb == 1:
+        # The symmetric amplitude matrix spans the singlet sector, including
+        # at exact singlet-triplet degeneracy. Project before diagonalization.
+        from quantum_extensions import davidson
+        i,j = np.triu_indices(M)
+        norm = np.where(i==j,1.,np.sqrt(2.))
+        x,y = i[:,None],j[:,None]
+        pair = (g_act[x,i,y,j] + g_act[x,j,y,i])*(.5*norm[:,None]*norm)
+        diag = h_act.diagonal()[i]+h_act.diagonal()[j]+pair.diagonal()
+        def unpack(v):
+            a = np.empty((M,M))
+            a[i,j] = a[j,i] = v/norm
+            return a
+        def action(v):
+            a = h_act @ unpack(v)
+            return pair @ v + norm*(a[i,j]+a[j,i])
+        start = np.zeros_like(diag)
+        start[0] = 1.
+        start[diag.argmin()] += 1.
+        e,v,_,res,it = davidson(action,diag,start,tol=1e-9,max_iter=300)
+        c = unpack(v)
+        d = 2*c @ c.T
+        t = t_core_exp + float(np.sum(d*t_act))
+        e += e_core
+        return dict(E_tot=e,E_elec=e-e_nuc,T_exp=t,V_exp=e-t,rdm1_act=d,ci_vec=c,
+                    n_det=M*M,eigen_residual=res,roots=np.array([e]),iterations=it)
 
     # Fast exact path for 2 active electrons (na=1, nb=1) -> exact dense diagonalization
     if na == 1 and nb == 1:

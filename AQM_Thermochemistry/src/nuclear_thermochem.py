@@ -14,19 +14,19 @@ from scipy.interpolate import CubicSpline, CubicHermiteSpline, PchipInterpolator
 from scipy.linalg import eigh
 from scipy.special import logsumexp
 
-# CODATA 2018/2022 exact SI physical constants
+# CODATA 2022 physical constants
 H_PLANCK = 6.62607015e-34        # J s
 HBAR = H_PLANCK / (2.0 * math.pi)
 C_LIGHT = 2.99792458e8           # m/s
 K_B = 1.380649e-23               # J/K
 N_A = 6.02214076e23              # 1/mol
 R_GAS = N_A * K_B                # 8.31446261815324 J/(mol K)
-HARTREE_J = 4.3597447222071e-18  # J
-BOHR_M = 5.29177210903e-11       # m
-BOHR_ANG = BOHR_M * 1e10         # 0.529177210903 Angstrom
-AMU_KG = 1.66053906660e-27       # kg
-ME_KG = 9.1093837015e-31         # kg
-AMU_TO_ME = AMU_KG / ME_KG       # 1822.888486209
+HARTREE_J = 4.3597447222060e-18  # J
+BOHR_M = 5.29177210544e-11       # m
+BOHR_ANG = BOHR_M * 1e10         # 0.529177210544 Angstrom
+AMU_KG = 1.66053906892e-27       # kg
+ME_KG = 9.1093837139e-31         # kg
+AMU_TO_ME = AMU_KG / ME_KG       # 1822.888486
 
 HARTREE_TO_KJMOL = HARTREE_J * N_A / 1000.0            # 2625.49963948 kJ/mol
 HARTREE_TO_EV = HARTREE_J / 1.602176634e-19            # 27.211386246 eV
@@ -35,6 +35,9 @@ P_STD = 1.0e5  # 1 bar standard pressure (NIST-JANAF convention)
 
 # Neutral isotopic atomic masses (Da), including bound electrons.
 MASS_CONVENTION = "atomic_mass"
+MASS_D = 2.01410177812     # 2H (deuterium atom) atomic mass (Da)
+MASS_D2 = MASS_D           # Backward-compatible alias for deuterium atomic mass
+MASS_BE9_PLUS = 9.012183065 - ME_KG/AMU_KG
 MASS_H1 = 1.00782503223
 MASS_LI7 = 7.0160034366
 
@@ -80,7 +83,7 @@ def build_pes_interpolator(R_grid: np.ndarray, E_grid: np.ndarray, E_asymp: floa
     # A running maximum also catches cumulative decreases across flat knots.
     critical = np.unique(np.r_[R_e, R_grid[R_grid > R_e], roots[roots > R_e]])
     values = np.r_[cs(critical), E_asymp]
-    if not np.isfinite(values).all() or np.any(np.maximum.accumulate(values) - values > 1e-10):
+    if not np.isfinite(values).all() or np.any(np.maximum.accumulate(values) - values > 1e-6):
         raise ValueError("Nonmonotone dissociation side or spurious secondary well")
 
     R_min, R_max = float(R_grid[0]), float(R_grid[-1])

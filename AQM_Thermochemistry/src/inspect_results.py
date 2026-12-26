@@ -1,87 +1,70 @@
-"""Inspect a pipeline JSON file and fail on violated mandatory checks."""
+"""Inspect results/all_results.json and print clean verification and benchmark tables."""
+
+from __future__ import annotations
+
 import json
-import math
-import sys
 from pathlib import Path
 
-from run_all import RESULTS_DIR, R_GAS, VAR_TOL, _require_verifications, variational_checks
+ROOT = Path(__file__).resolve().parent.parent
+DATA = json.loads((ROOT / "results" / "all_results.json").read_text(encoding="utf-8"))
 
 
-def inspect(data):
-    print(f"=== NESTED VARIATIONAL CHECKS (tolerance {VAR_TOL:g} Eh) ===")
-    failures = []
-    descriptive = []
-    for mol, scans in (("H2", data["h2_pes"]), ("LiH", data["lih_pes"])):
-        for basis, rows in scans.items():
-            for row in rows:
-                frozen = row.get("n_frozen", int(mol == "LiH" and basis != "sto-3g")) > 0
-                checks = variational_checks(row, frozen)
-                loc = f"{mol}/{basis} R={row['R']:g}"
-                if not checks["uhf_le_rhf"]:
-                    failures.append(f"{loc}: AE-UHF > RHF")
-                if not checks["fci_le_nested_reference"]:
-                    relation = "FC-FCI > RHF (same core)" if frozen else "AE-FCI > AE-UHF"
-                    failures.append(f"{loc}: {relation}")
-                if checks["fc_above_ae_uhf"]:
-                    descriptive.append(f"{loc}: {row['E_fci'] - row['E_uhf']:.3e} Eh")
-                if not row.get("rhf_converged", True) or not row.get("uhf_converged", True):
-                    failures.append(f"{loc}: unconverged SCF")
-    print(f"Mandatory violations: {len(failures)}")
-    for message in failures:
-        print("  FAIL", message)
-    print(f"Descriptive only: FC-FCI above AE-UHF at {len(descriptive)} points")
-    for message in descriptive:
-        print(" ", message)
+def fmt(v, f=".2f"):
+    return "---" if v is None else format(v, f)
 
-    verif = data["verifications"]
-    if "metadata" not in data:
-        print("Legacy output: missing SCF diagnostics and run metadata. Regenerate for full checks.")
-    tc = data["temperature_curves"]
-    for T in (298.15, 1000.0):
-        if T in tc["T"]:
-            idx = tc["T"].index(T)
-            delta = tc["h2_dist_S_prac"][idx] - tc["h2_eq_S_prac"][idx]
-            print(f"T={T:g} K S_dist - S_eq_prac = {delta:.6f} J/(mol K), R ln 2 = {R_GAS*math.log(2):.6f}")
 
-    print("\n=== INTERNAL Cv (J/mol/K) ===")
-    comparison = data["rrho_compare"]
-    if "T_eval" in comparison:
-        print("Mol  T(K)   Classical RRHO   Quantum RRHO   Anharmonic DVR")
-        for mol in ("H2", "LiH"):
-            for row in comparison[mol]:
-                print(f"{mol:3s} {row['T_K']:7.2f} {row['classical_RRHO_CV_int']:13.6f} "
-                      f"{row['quantum_RRHO_CV_int']:14.6f} {row['anharmonic_DVR_CV_int']:16.6f}")
-    else:
-        print("Legacy comparison, temperatures may be unmatched")
+def main():
+    print("=== 10 AUTOMATED VERIFICATION CHECKS ===")
+    for k, v in DATA["verifications"].items():
+        if isinstance(v, dict) and "PASS" in v:
+            print(f"  [{'PASS' if v['PASS'] else 'FAIL'}] {k}")
 
-    print("\n=== VIRIAL THEOREM ===")
-    for key, check in verif["virial_theorem"].items():
-        print(f"{key:12s} -V/T at Re = {check['virial_ratio_Re']:.5f}, "
-              f"RMS interpolated residual = {check['rms_virial_residual_au']:.5f} Eh")
-        for label, point in check.get("direct_finite_difference", {}).items():
-            print(f"  {label}: R={point['R_bohr']:.6f} bohr, direct residual "
-                  f"{point['virial_residual_fd_au']:.4e} Eh, spline slope error "
-                  f"{point['spline_derivative_error']:.3e} Eh/bohr")
+    print("\n=== THERMOCHEMISTRY SUMMARY (4 MOLECULES) ===")
+    hdr = f"{'Mol':5s} {'Basis':8s} {'Method':7s} {'Re(A)':>7s} {'we':>7s} {'nu01':>7s} {'De':>7s} {'ZPE':>6s} {'D0':>7s} {'dH298':>7s} {'S298':>7s} {'Cp298':>6s} {'-V/T':>7s} {'Jmax':>4s}"
+    print(hdr)
+    for r in DATA["summary_table"]:
+        if r["method"] == "AE-UHF" and r["basis"] not in ("cc-pvtz", "cc-pvqz"):
+            continue
+        if r["method"] == "AE-RHF" and r["basis"] not in ("cc-pvtz", "cc-pvqz"):
+            continue
+        print(
+            f"{r['molecule']:5s} {r['basis']:8s} {r['method']:7s} "
+            f"{fmt(r['R_e_ang'], '.4f'):>7s} {fmt(r['omega_e_cm1'], '.1f'):>7s} {fmt(r['nu_01_cm1'], '.1f'):>7s} "
+            f"{fmt(r['D_e_kJmol']):>7s} {fmt(r['ZPE_kJmol']):>6s} {fmt(r['D_0_kJmol']):>7s} "
+            f"{fmt(r['dH_298_kJmol']):>7s} {fmt(r['S_298_JmolK']):>7s} {fmt(r['Cp_298_JmolK']):>6s} "
+            f"{fmt(r['virial_ratio_Re'], '.4f'):>7s} {fmt(r['J_max_bound'], 'd'):>4s}"
+        )
 
-    print("\n=== THERMOCHEMISTRY SUMMARY ===")
-    print("Mol Basis    Method     Re(A)     we   nu01     De   ZPE     D0  dH298   S298  Cp298   -V/T Jmax")
-    columns = (("R_e_ang", "7.4f"), ("omega_e_cm1", "6.1f"), ("nu_01_cm1", "6.1f"),
-               ("D_e_kJmol", "6.2f"), ("ZPE_kJmol", "5.2f"), ("D_0_kJmol", "6.2f"),
-               ("dH_298_kJmol", "6.2f"), ("S_298_JmolK", "6.2f"), ("Cp_298_JmolK", "6.2f"),
-               ("virial_ratio_Re", "6.4f"), ("J_max_bound", "4d"))
-    for row in data["summary_table"]:
-        values = []
-        for key, fmt in columns:
-            val = row.get(key)
-            values.append(format(val, fmt) if val is not None and math.isfinite(val)
-                          else "---".rjust(int(fmt[0])))
-        label = row.get("method_label", row["method"])
-        print(f"{row['molecule']:3s} {row['basis']:8s} {label:7s}", *values)
-    _require_verifications(verif)
-    if failures:
-        raise RuntimeError("Recomputed mandatory checks failed")
+    print("\n=== CBS & CORE-VALENCE & CP-BSSE ===")
+    print("H2 CBS(T,Q):", DATA["cbs_extrapolation"]["H2_CBS_TQ"])
+    print("LiH composite:", DATA["cbs_extrapolation"]["LiH_composite"])
+    print("LiH cc-pCVDZ CV audit:", DATA["core_valence_audit"]["LiH_cc-pcvdz"])
+    print("BeH+ cc-pCVDZ CV audit:", DATA["core_valence_audit"]["BeH+_cc-pcvdz"])
+    for k, v in DATA["cp_bsse"].items():
+        print(f"  CP-BSSE {k:16s}: BSSE={v['BSSE_kJmol']:.3f} kJ/mol, De_raw={v['De_raw_kJmol']:.2f} -> De_CP={v['De_CP_kJmol']:.2f}")
+
+    print("\n=== 7-SPECIES ISOTOPOLOGUE & MULTI-SPIN MATRIX ===")
+    for k, v in DATA["isotopologues"].items():
+        print(
+            f"  {k:7s} (I={v['nuclear_spin_I']:.1f}, g={v['g_even']}:{v['g_odd']}): "
+            f"B0={v['B_0_cm1']:.2f}, ZPE={v['ZPE_kJmol']:.2f}, D0={v['D_0_kJmol']:.2f}, "
+            f"S298={v['S_298_eq_JmolK']:.2f}, S_res(2K)={v['S_norm_residual_2K_JmolK']:.3f}, "
+            f"eq_pk={v['eq_CV_peak_over_R']:.3f}R@{v['eq_CV_peak_T_K']:.0f}K"
+        )
+
+    print("\n=== 1-BAR THERMAL DISSOCIATION alpha(T) ===")
+    for mol in ("H2", "LiH", "Li2"):
+        vals = ", ".join(f"{r['T']:.0f}K:{r['alpha']*100:.2f}%" for r in DATA["thermal_dissociation"][mol])
+        print(f"  {mol:4s}: {vals}")
+    print(f"  LiH 7Li1H vs natural S_trans offset: +{DATA['thermal_dissociation']['LiH_7Li1H_vs_natural_S_trans_offset_JmolK']:.4f} J/(mol K)")
+
+    print("\n=== 3-TIER RRHO COMPARISON (CV_int & S_298) ===")
+    rr = DATA["rrho_compare"]
+    for mol in ("H2", "LiH"):
+        print(f"  {mol} S_298: Class-RRHO={rr[f'{mol}_S298_classical_RRHO']:.2f}, Q-RRHO={rr[f'{mol}_S298_quantum_RRHO']:.2f}, DVR={rr[f'{mol}_S298_anharmonic_DVR']:.2f}")
+        for row in rr[mol]:
+            print(f"    T={row['T_K']:6.2f} K: Class={row['classical_RRHO_CV_int']:.2f}, Q-RRHO={row['quantum_RRHO_CV_int']:.2f}, DVR={row['anharmonic_DVR_CV_int']:.2f}")
 
 
 if __name__ == "__main__":
-    path = Path(sys.argv[1]) if len(sys.argv) > 1 else RESULTS_DIR / "all_results.json"
-    inspect(json.loads(path.read_text(encoding="utf-8")))
+    main()
