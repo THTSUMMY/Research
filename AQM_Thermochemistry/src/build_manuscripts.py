@@ -1249,7 +1249,7 @@ def build_english_manuscript(data: dict) -> Path:
         "All source code (src/integrals.py, src/verify_integrals.py, src/quantum_extensions.py, src/electronic_structure.py, "
         "src/nuclear_thermochem.py, src/run_all.py, src/test_verify.py), Basis Set Exchange definitions (data/basis_sets.json), "
         "computed thermochemical tables (results/thermochemistry_summary.csv), OriginPro 2025b project files "
-        "(figures_origin/AQM_Figures_Origin2025b_EN.opju), and vector workflow diagrams (figures_ppt/AQM_Workflow_EN.pptx) are "
+        "(figures_origin/AQM_Figures_Origin2025b_EN.opju), and vector workflow diagrams (figures_ppt/AQM_Flowchart_EN.pptx) are "
         "openly available at https://github.com/THTSUMMY/Research (directory AQM_Thermochemistry/). The complete 319-geometry "
         "pipeline and 13-test verification suite execute deterministically in ~86 s on a standard multi-core workstation."
     )
@@ -1796,7 +1796,7 @@ def build_chinese_manuscript(data: dict) -> Path:
         "本文全部核心源代码（src/integrals.py、src/verify_integrals.py、src/quantum_extensions.py、src/electronic_structure.py、"
         "src/nuclear_thermochem.py、src/run_all.py、src/test_verify.py）、基组数据（data/basis_sets.json）、汇总热化学表"
         "（results/thermochemistry_summary.csv）、OriginPro 2025b 绘图工程（figures_origin/AQM_Figures_Origin2025b_ZH.opju）"
-        "及矢量流程图（figures_ppt/AQM_Workflow_ZH.pptx）均开源托管于 https://github.com/THTSUMMY/Research（AQM_Thermochemistry/ 目录）。"
+        "及矢量流程图（figures_ppt/AQM_Flowchart_ZH.pptx）均开源托管于 https://github.com/THTSUMMY/Research（AQM_Thermochemistry/ 目录）。"
         "全部 319 构型计算与 13 项单元测试在常规多核工作站上约 86 s 即可确定性复现。"
     )
 
